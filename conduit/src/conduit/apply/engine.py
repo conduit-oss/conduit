@@ -30,9 +30,11 @@ from conduit.apply.feedback import trim_test_feedback
 from conduit.apply.inventory import (
     build_allowlist,
     build_inventory,
+    collect_function_removed_names,
     import_feedback,
     inventory_token_estimate,
     is_imports_failure,
+    remap_rejected_names,
     unknown_sdk_imports,
 )
 from conduit.apply.nonecheck import NONE_CHECK
@@ -997,8 +999,13 @@ def _apply_one(
     pack.connected = _connected(config, site, pack)
     pack.removed_name_uses = _with_received_types(config, site, pack.removed_name_uses)
     pack.producer_rewrites = _producer_rewrites(config, pack)
-    pack.sdk_allowlist, pack.sdk_inventory = _sdk_inventory(site, pack)
+    pack.sdk_allowlist, pack.sdk_inventory, pack.sdk_name_moves = _sdk_inventory(site, pack)
     inv_tokens = inventory_token_estimate(pack.sdk_inventory)
+    remap_tokens = 0
+    if pack.sdk_name_moves:
+        remap_line = "sdk_name_moves: " + "; ".join(pack.sdk_name_moves)
+        remap_tokens = max(1, (len(remap_line) + 3) // 4)
+    prompt_extra_tokens = inv_tokens + remap_tokens
     inventory_charged = False
 
     last_error = ""
@@ -1022,11 +1029,11 @@ def _apply_one(
                 feedback=feedback,
                 max_tokens=min(2048, remaining),
             )
-            # Inventory text repeats on every propose; charge it once against the site budget.
+            # Inventory + remap lines repeat on every propose; charge them once per site.
             charge = used
-            if inv_tokens and inventory_charged:
-                charge = max(1, used - inv_tokens)
-            elif inv_tokens:
+            if prompt_extra_tokens and inventory_charged:
+                charge = max(1, used - prompt_extra_tokens)
+            elif prompt_extra_tokens:
                 inventory_charged = True
             site_tokens += charge
             report.tokens_used += used
@@ -2249,10 +2256,14 @@ def _with_earlier(message: str, current: list[str], earlier: list[str]) -> str:
     return head + sep + tail
 
 
-def _sdk_inventory(site: ImpactSite, pack: ContextPack) -> tuple[list[str], list[str]]:
-    """``(allowlist, trimmed prompt inventory)`` for the installed target SDK.
+def _sdk_inventory(
+    site: ImpactSite, pack: ContextPack
+) -> tuple[list[str], list[str], list[str]]:
+    """``(allowlist, trimmed prompt inventory, name-move pairs)`` for the target SDK.
 
     Empty allowlist when the package is unavailable (gate off, no prompt section).
+    Name-move pairs are compact ``old -> new`` strings for removed names in the
+    flagged function (exact leaf matches preferred); empty when none apply.
     """
     related = [
         site.symbol,
@@ -2270,9 +2281,25 @@ def _sdk_inventory(site: ImpactSite, pack: ContextPack) -> tuple[list[str], list
             file_imports=pack.imports,
             allowlist=allowlist,
         )
-        return allowlist, inventory
+        removed = collect_function_removed_names(
+            dependency=site.dependency,
+            allowlist=allowlist,
+            imports=pack.imports,
+            function_source=pack.function_source,
+            related=related,
+        )
+        moves = [
+            item.format_pair()
+            for item in remap_rejected_names(
+                removed,
+                allowlist,
+                source=pack.full_source or pack.function_source,
+                dependency=site.dependency,
+            )
+        ]
+        return allowlist, inventory, moves
     except Exception:  # noqa: BLE001 — empty lists keep prior behaviour
-        return [], []
+        return [], [], []
 
 
 def _reject_unknown_sdk_imports(pack: ContextPack, patched: str) -> None:
@@ -2292,6 +2319,7 @@ def _reject_unknown_sdk_imports(pack: ContextPack, patched: str) -> None:
             pack.sdk_inventory,
             dependency=pack.site.dependency,
             allowlist=allowlist,
+            source=patched,
         )
     )
 

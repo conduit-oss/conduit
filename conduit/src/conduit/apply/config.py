@@ -27,6 +27,7 @@ ENV_ENABLE_THINKING_SMALL = "CONDUIT_APPLY_ENABLE_THINKING_SMALL"
 
 DEFAULT_MAX_TOKENS_PER_SITE = 8_000
 DEFAULT_MAX_ATTEMPTS = 3
+# Remap-line cap lives in inventory.MAX_REMAP; keep the site token budget unchanged.
 
 
 @dataclass(frozen=True)
