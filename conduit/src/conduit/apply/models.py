@@ -81,6 +81,8 @@ class ContextPack:
     sdk_inventory: list[str] = field(default_factory=list)
     #: Full installed-SDK public surface for the import gate (not put in the prompt).
     sdk_allowlist: list[str] = field(default_factory=list)
+    #: Compact new-SDK docstring Examples/Usage for the propose prompt (empty → omit).
+    new_usage_example: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -109,6 +111,7 @@ class ContextPack:
             "new_docstring": self.new_docstring,
             "candidates": list(self.candidates),
             "sdk_inventory": list(self.sdk_inventory),
+            "new_usage_example": self.new_usage_example,
         }
 
 
