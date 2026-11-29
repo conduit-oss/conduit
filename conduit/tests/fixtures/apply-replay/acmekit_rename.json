@@ -1,0 +1,64 @@
+{
+  "id": "acmekit-complete-to-generate",
+  "file_path": "app.py",
+  "full_source": "from acmekit import Client\n\n\ndef run(prompt: str) -> str:\n    return Client().complete(prompt)\n",
+  "imports": "from acmekit import Client",
+  "function_name": "run",
+  "function_source": "def run(prompt: str) -> str:\n    return Client().complete(prompt)\n",
+  "function_start_line": 4,
+  "function_end_line": 5,
+  "flagged_line": 5,
+  "flagged_expr": "Client().complete(prompt)",
+  "dependency": "acmekit",
+  "from_version": "1.0.0",
+  "to_version": "2.0.0",
+  "change": "Client.complete renamed to Client.generate",
+  "release_diff": {
+    "kind": "renamed",
+    "old": "acmekit.Client.complete",
+    "new": "acmekit.Client.generate"
+  },
+  "new_signature": "def generate(self, prompt: str) -> str",
+  "new_docstring": "Generate a completion for prompt.",
+  "candidates": [
+    {
+      "symbol": "acmekit.Client.generate",
+      "score": 0.9
+    }
+  ],
+  "sdk_inventory": [
+    "acmekit",
+    "acmekit.Client",
+    "acmekit.Client.generate",
+    "acmekit.Client.send",
+    "acmekit.VERSION",
+    "acmekit.Widget",
+    "acmekit.connect"
+  ],
+  "sdk_allowlist": [
+    "acmekit",
+    "acmekit.Client",
+    "acmekit.Client.generate",
+    "acmekit.Client.send",
+    "acmekit.VERSION",
+    "acmekit.Widget",
+    "acmekit.connect",
+    "acmekit.client",
+    "acmekit.client.Client",
+    "acmekit.types",
+    "acmekit.types.Widget"
+  ],
+  "site": {
+    "path": "app.py",
+    "line": 5,
+    "expr": "Client().complete(prompt)",
+    "dependency": "acmekit",
+    "from_version": "1.0.0",
+    "to_version": "2.0.0",
+    "change": "Client.complete renamed to Client.generate",
+    "confidence": "high",
+    "source": "replay",
+    "kind": "renamed",
+    "symbol": "acmekit.Client.complete"
+  }
+}
