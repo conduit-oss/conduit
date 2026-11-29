@@ -5,7 +5,8 @@ Before a fix prompt, ``build_allowlist`` walks the installed package with
 then trims that surface to names related to the call site (hard cap ~30 names /
 ~600 tokens) for the propose prompt. After a rewrite, ``unknown_sdk_imports``
 checks every import from that package against the full allowlist; misses become
-feedback with ``difflib`` suggestions and count as the apply ``imports`` failure
+feedback with real leaf-name relocations (exact match preferred; ``difflib``
+fuzzy only as a labelled fallback) and count as the apply ``imports`` failure
 stage once retries are exhausted.
 
 When the package is not installed, both lists are empty and callers keep
@@ -19,7 +20,8 @@ import difflib
 import importlib.machinery
 import importlib.util
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from conduit.impact.candidates import symbol_tokens
@@ -30,10 +32,16 @@ MAX_INVENTORY = 30
 MAX_INVENTORY_TOKENS = 600
 #: How many near-miss suggestions to list per unknown name.
 _MAX_SUGGESTIONS = 3
+#: Hard cap for old→new leaf remaps shown in the propose line / gate feedback.
+MAX_REMAP = 12
+#: Label appended when only a spelling look-alike (not exact leaf) was found.
+FUZZY_FALLBACK_LABEL = "fuzzy fallback"
 #: Distinctive stage token for needs-human / eval bucketing (import failures).
 IMPORTS_STAGE = "imports"
 #: Phrase included in feedback and final errors so retries and reports match.
 IMPORTS_FAILURE = f"{IMPORTS_STAGE}: unknown names from"
+#: Prefix for the compact relocate line in the propose prompt.
+REMAP_LINE_PREFIX = "sdk_name_moves: "
 
 _IMPORT_FROM = re.compile(
     r"^\s*from\s+([\w.]+)\s+import\s+(.+)$", re.MULTILINE
@@ -110,6 +118,143 @@ def inventory_token_estimate(inventory: Iterable[str]) -> int:
     return max(1, (len(line) + 3) // 4)
 
 
+@dataclass(frozen=True)
+class NameRemap:
+    """One old dotted name relocated (or fuzzy-matched) in the installed target SDK."""
+
+    old: str
+    new: tuple[str, ...]
+    exact: bool
+
+    def format_pair(self) -> str:
+        """Compact ``old -> new[, new…]``; appends the fuzzy label when not exact."""
+        targets = ", ".join(self.new) if self.new else "?"
+        if self.exact:
+            return f"{self.old} -> {targets}"
+        return f"{self.old} -> {targets} ({FUZZY_FALLBACK_LABEL})"
+
+
+def index_by_leaf(allowlist: Iterable[str]) -> dict[str, list[str]]:
+    """Public leaf name → sorted unique dotted paths in the installed SDK allowlist."""
+    index: dict[str, list[str]] = {}
+    for item in allowlist:
+        if not item:
+            continue
+        leaf = item.rsplit(".", 1)[-1]
+        if not leaf or leaf.startswith("_"):
+            continue
+        bucket = index.setdefault(leaf, [])
+        if item not in bucket:
+            bucket.append(item)
+    for paths in index.values():
+        paths.sort()
+    return index
+
+
+def remap_rejected_names(
+    rejected: Iterable[str],
+    allowlist: Iterable[str],
+    *,
+    source: str = "",
+    dependency: str = "",
+    limit: int = MAX_REMAP,
+) -> list[NameRemap]:
+    """Map rejected / removed dotted names to their new locations by leaf name.
+
+    Prefers exact leaf matches in ``allowlist``. When a rejected name is only a
+    module path (e.g. ``acmesdk.errors``), expands to the leaf names ``source``
+    actually imports or attributes from that module. Names with no exact leaf
+    fall back to ``difflib`` look-alikes labelled ``fuzzy fallback``. Capped at
+    ``limit`` entries; ambiguous exact hits list every location in sorted order.
+    """
+    names = [item for item in allowlist if item]
+    if not names:
+        return []
+    top = package_root(dependency)
+    index = index_by_leaf(names)
+    leaves_sorted = sorted(index)
+    expanded = _expand_rejected(rejected, source=source, top=top, allowlist=set(names))
+    out: list[NameRemap] = []
+    seen_old: set[str] = set()
+    cap = max(0, limit)
+    for old in expanded:
+        if len(out) >= cap:
+            break
+        if not old or old in seen_old:
+            continue
+        seen_old.add(old)
+        leaf = old.rsplit(".", 1)[-1]
+        exact_hits = [path for path in index.get(leaf, []) if path != old]
+        if exact_hits:
+            out.append(NameRemap(old=old, new=tuple(exact_hits), exact=True))
+            continue
+        fuzzy = _fuzzy_leaf_targets(leaf, leaves_sorted, index, exclude=old)
+        if fuzzy:
+            out.append(NameRemap(old=old, new=tuple(fuzzy), exact=False))
+    return out
+
+
+def collect_function_removed_names(
+    *,
+    dependency: str,
+    allowlist: Iterable[str],
+    imports: str = "",
+    function_source: str = "",
+    related: Iterable[str] = (),
+) -> list[str]:
+    """Old SDK dotted names used by the flagged function that are absent from the allowlist.
+
+    Combines file import bindings, attribute chains in the function body, and
+    related site symbols so the first propose prompt can show relocations early.
+    """
+    top = package_root(dependency)
+    names = {item for item in allowlist if item}
+    if not top or not names:
+        return []
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def add(dotted: str) -> None:
+        if not dotted or dotted in seen:
+            return
+        if not _belongs(dotted, top) and dotted != top:
+            return
+        if dotted in names:
+            return
+        leaf = dotted.rsplit(".", 1)[-1]
+        # Root re-export still counts as valid (same rule as the import gate).
+        if f"{top}.{leaf}" in names and dotted == f"{top}.{leaf}":
+            return
+        seen.add(dotted)
+        candidates.append(dotted)
+
+    for hint in related:
+        text = (hint or "").strip()
+        if text and (_belongs(text, top) or text == top):
+            add(text)
+    for dotted in _hints_from_imports(imports, top):
+        add(dotted)
+    for dotted in _attribute_sdk_names(function_source, top):
+        add(dotted)
+    return candidates
+
+
+def format_remap_line(remaps: Iterable[NameRemap]) -> str:
+    """One-line prompt fragment of old→new moves; empty when there is nothing to show."""
+    pairs = [item.format_pair() for item in remaps if item.new]
+    if not pairs:
+        return ""
+    return REMAP_LINE_PREFIX + "; ".join(pairs)
+
+
+def remap_token_estimate(remaps: Iterable[NameRemap]) -> int:
+    """Rough token cost of the remap line (charged at most once per site)."""
+    line = format_remap_line(remaps)
+    if not line:
+        return 0
+    return max(1, (len(line) + 3) // 4)
+
+
 def unknown_sdk_imports(
     source: str,
     dependency: str,
@@ -163,19 +308,42 @@ def import_feedback(
     *,
     dependency: str,
     allowlist: Iterable[str] | None = None,
+    source: str = "",
 ) -> str:
-    """Retry / needs-human text listing bad names and nearest inventory matches."""
+    """Retry / needs-human text with exact leaf remaps; fuzzy spelling only as fallback."""
     top = package_root(dependency) or dependency or "the target SDK"
     pool = [item for item in inventory if item]
-    if allowlist:
-        # Prefer prompt inventory, then fill from the full allowlist for suggestions.
-        extra = [item for item in allowlist if item and item not in pool]
+    full = [item for item in (allowlist or []) if item]
+    if full:
+        extra = [item for item in full if item not in pool]
         pool = pool + extra
+    remaps = remap_rejected_names(
+        unknown,
+        full or pool,
+        source=source,
+        dependency=dependency,
+        limit=MAX_REMAP,
+    )
     lines = [
-        f"{IMPORTS_FAILURE} {top}: "
-        "import only names from target_sdk_inventory (or real public names of that SDK)."
+        (
+            f"{IMPORTS_FAILURE} {top}: "
+            "import only names from target_sdk_inventory (or real public names of that SDK)."
+        )
     ]
+    # Prefer the expanded remap keys (module → used leaves) when present.
+    reported: set[str] = set()
+    for item in remaps:
+        lines.append(f"- {item.format_pair()}")
+        reported.add(item.old)
+        # Also mark the rejected module prefix so we do not double-list it as bare.
+        parent = item.old.rsplit(".", 1)[0] if "." in item.old else ""
+        if parent in unknown:
+            reported.add(parent)
     for name in unknown:
+        if name in reported or any(
+            mapped.old.startswith(name + ".") for mapped in remaps
+        ):
+            continue
         near = difflib.get_close_matches(name, pool, n=_MAX_SUGGESTIONS, cutoff=0.4)
         if not near:
             leaf = name.rsplit(".", 1)[-1]
@@ -193,7 +361,9 @@ def import_feedback(
                     for hit in leaf_hits
                 ]
         if near:
-            lines.append(f"- {name} (did you mean: {', '.join(near)}?)")
+            lines.append(
+                f"- {name} -> {', '.join(near)} ({FUZZY_FALLBACK_LABEL})"
+            )
         else:
             lines.append(f"- {name}")
     lines.append(
@@ -201,6 +371,146 @@ def import_feedback(
         f"({IMPORTS_STAGE} stage)."
     )
     return "\n".join(lines)
+
+
+def _expand_rejected(
+    rejected: Iterable[str],
+    *,
+    source: str,
+    top: str,
+    allowlist: set[str],
+) -> list[str]:
+    """Flatten rejected imports; expand bare modules into used leaf paths from ``source``."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for name in rejected:
+        if not name or name in seen:
+            continue
+        leaves = leaves_used_from_module(source, name, top=top) if top else []
+        if leaves and name not in allowlist:
+            for leaf in leaves:
+                dotted = f"{name}.{leaf}"
+                if dotted not in seen:
+                    seen.add(dotted)
+                    out.append(dotted)
+            seen.add(name)
+            continue
+        seen.add(name)
+        out.append(name)
+    return out
+
+
+def leaves_used_from_module(source: str, module: str, *, top: str) -> list[str]:
+    """Leaf names the repo source imports or attributes from ``module`` (deterministic)."""
+    if not source or not module or not top:
+        return []
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add(leaf: str) -> None:
+        if leaf and not leaf.startswith("_") and leaf not in seen and leaf.isidentifier():
+            seen.add(leaf)
+            found.append(leaf)
+
+    # Local aliases that refer to ``module`` (import module as X / from pkg import mod as X).
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == module or alias.name.startswith(module + "."):
+                    aliases.add(alias.asname or alias.name.split(".")[-1])
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                continue
+            mod = node.module or ""
+            if mod == module:
+                for alias in node.names:
+                    if alias.name != "*":
+                        add(alias.name)
+            elif _belongs(mod, top) and module.startswith(mod + "."):
+                # from acmesdk import errors  → module acmesdk.errors
+                tail = module[len(mod) + 1 :]
+                head = tail.split(".", 1)[0]
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    if alias.name == head or local == head:
+                        aliases.add(local)
+            elif module == mod or module.startswith(mod + "."):
+                pass
+    # Attribute chains: module.Leaf or alias.Leaf
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute):
+            continue
+        dotted = _attr_dotted(node)
+        if not dotted:
+            continue
+        if dotted.startswith(module + "."):
+            rest = dotted[len(module) + 1 :]
+            add(rest.split(".", 1)[0])
+            continue
+        for alias in aliases:
+            if dotted.startswith(alias + "."):
+                add(dotted[len(alias) + 1 :].split(".", 1)[0])
+    return found
+
+
+def _attr_dotted(node: ast.AST) -> str:
+    parts: list[str] = []
+    cur: ast.AST | None = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
+def _attribute_sdk_names(source: str, top: str) -> list[str]:
+    """Dotted SDK attribute paths referenced in ``source`` (e.g. ``acmesdk.errors.X``)."""
+    if not source or not top:
+        return []
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute):
+            continue
+        dotted = _attr_dotted(node)
+        if not dotted or not _belongs(dotted, top):
+            continue
+        if dotted not in seen:
+            seen.add(dotted)
+            out.append(dotted)
+    return out
+
+
+def _fuzzy_leaf_targets(
+    leaf: str,
+    leaves_sorted: Sequence[str],
+    index: dict[str, list[str]],
+    *,
+    exclude: str,
+) -> list[str]:
+    """Nearest leaf-name look-alikes from the allowlist index (deterministic, capped)."""
+    if not leaf or not leaves_sorted:
+        return []
+    hits = difflib.get_close_matches(leaf, list(leaves_sorted), n=_MAX_SUGGESTIONS, cutoff=0.6)
+    targets: list[str] = []
+    for hit in hits:
+        for path in index.get(hit, []):
+            if path != exclude and path not in targets:
+                targets.append(path)
+            if len(targets) >= _MAX_SUGGESTIONS:
+                return targets
+    return targets
 
 
 def is_imports_failure(text: str) -> bool:
@@ -303,10 +613,7 @@ def _public_names(top: str, sources: dict[str, str]) -> set[str]:
             continue
         exported = _all_names(tree)
         for node in _module_body(tree):
-            if isinstance(node, ast.ClassDef):
-                if _keep(node.name, exported):
-                    names.add(f"{module}.{node.name}")
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 if _keep(node.name, exported):
                     names.add(f"{module}.{node.name}")
             elif isinstance(node, ast.Assign):

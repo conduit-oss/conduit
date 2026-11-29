@@ -79,6 +79,9 @@ class ContextPack:
     sdk_inventory: list[str] = field(default_factory=list)
     #: Full installed-SDK public surface for the import gate (not put in the prompt).
     sdk_allowlist: list[str] = field(default_factory=list)
+    #: Compact old→new leaf remaps for removed names in the flagged function
+    #: (formatted pairs; empty → omit the sdk_name_moves prompt line).
+    sdk_name_moves: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {

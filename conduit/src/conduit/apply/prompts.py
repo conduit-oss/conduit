@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 
-from conduit.apply.inventory import format_inventory_line
+from conduit.apply.inventory import REMAP_LINE_PREFIX, format_inventory_line
 from conduit.apply.models import ContextPack
 
 
@@ -21,6 +21,8 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "provided (candidates are newer-wheel public symbols that share name tokens).\n"
         "- When target_sdk_inventory is present, prefer those modules/classes/functions/"
         "constants for the target SDK; do not invent import paths or names.\n"
+        "- When sdk_name_moves is present, those are real relocations of the same leaf\n"
+        "  name in the installed target SDK (exact matches first; fuzzy fallback labelled).\n"
         "- Respond with a JSON object only:\n"
         '  {"function_source": "<full def ...>", "new_imports": ["import ...", ...]}\n'
         "- function_source must be the complete function definition (def/async def),\n"
@@ -83,11 +85,21 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         )
         user["repo_dict_keys"] = pack.dict_key_hints
     inventory_line = format_inventory_line(pack.sdk_inventory)
+    remap_line = ""
+    if pack.sdk_name_moves:
+        remap_line = REMAP_LINE_PREFIX + "; ".join(
+            item for item in pack.sdk_name_moves if item
+        )
     if inventory_line:
         system += (
             "- target_sdk_inventory lists real public names near this call site from the\n"
             "  installed target SDK. Prefer them for imports; invented names fail the\n"
             "  imports check.\n"
+        )
+    if remap_line:
+        system += (
+            "- sdk_name_moves lists where removed names used in this function live in the\n"
+            "  installed target SDK. Prefer those paths for imports.\n"
         )
     helpers = same_file_helpers(pack)
     if helpers:
@@ -97,9 +109,11 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "Context pack (JSON):\n"
         f"{json.dumps(user, indent=2)}\n\n"
     )
-    # Compact one-liner outside the indented JSON so inventory does not balloon tokens.
+    # Compact one-liners outside the indented JSON so inventory/remaps do not balloon tokens.
     if inventory_line:
         body += inventory_line + "\n\n"
+    if remap_line:
+        body += remap_line + "\n\n"
     body += "Return JSON with function_source and new_imports that fixes the flagged call site."
     if feedback:
         body += f"\n\nPrevious attempt failed:\n{feedback}\nRetry with a corrected rewrite."
