@@ -229,6 +229,33 @@ Docs: [Token Factory intro](https://docs.tokenfactory.nebius.com/api-reference/i
 
 On a bump pull request, the [GitHub Action guide](docs/github-actions.md) is what posts the comment. Status strings (`fixed (verified)`, `fixed, not covered by tests`, `fixed, needs review`, `needs-human`, `skipped`) are explained there.
 
+#### Replay the propose step
+
+`python -m conduit.apply.replay` rebuilds the propose messages for one call site from a saved artifact — without re-running map, impact, or the full test suite. Use it to iterate on `propose_messages`, the import gate, or retry feedback.
+
+Each `conduit apply --json` result that has a context pack now includes a `replay` block (the inputs to `propose_messages` plus the SDK allowlist for the import gate). You can also hand-write a minimal site fixture (see `conduit/tests/fixtures/apply-replay/`).
+
+```bash
+# Print messages + token estimate (no LLM call)
+python -m conduit.apply.replay --dry conduit/tests/fixtures/apply-replay/acmekit_rename.json
+
+# Call Token Factory; run splice + import gate in a temp copy (no repo tests)
+export NEBIUS_API_KEY=...   # never commit or log this
+python -m conduit.apply.replay --live conduit/tests/fixtures/apply-replay/ --attempts 3
+
+# Optional: also run a test command after a gate-passing splice
+python -m conduit.apply.replay --live path/to/apply.json --with-tests --test-cmd "python -m pytest -q"
+```
+
+| Flag | Meaning |
+|------|---------|
+| `--dry` | Rebuild and print propose messages; estimate tokens; no LLM. |
+| `--live` | Call the configured apply LLM; print per-attempt gate pass/fail, feedback, and function diff. |
+| `--attempts` | Max propose attempts in `--live` (default 3). |
+| `--with-tests` / `--test-cmd` | Run a shell check after a gate-passing splice (off by default). |
+
+A directory of `*.json` fixtures prints a summary table (site, attempts, gate, tokens). API keys are never printed.
+
 ### service
 
 `conduit service` saves a map for one customer, then checks it later and writes a local note of lines that break.
