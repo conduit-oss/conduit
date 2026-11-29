@@ -391,6 +391,29 @@ def test_trim_test_feedback_keeps_last_n_lines():
     assert "earlier lines omitted" in trimmed
 
 
+def test_keep_test_failure_feedback_survives_later_static_error():
+    from conduit.apply.feedback import (
+        is_test_failure_feedback,
+        keep_test_failure_feedback,
+    )
+
+    sticky = (
+        "Your previous rewrite passed the static check but the tests failed:\n"
+        "def second(client):\n    return client.bad_call(2)\n"
+        "Test output:\n"
+        "AttributeError: 'Client' object has no attribute 'bad_call'"
+    )
+    assert is_test_failure_feedback(sticky)
+    assert not is_test_failure_feedback("impact site still flagged after patch")
+    merged = keep_test_failure_feedback(sticky, "impact site still flagged after patch")
+    assert "Test output:" in merged
+    assert "bad_call" in merged
+    assert "impact site still flagged after patch" in merged
+    assert "Then a later attempt failed:" in merged
+    # Already embedded: do not duplicate.
+    assert keep_test_failure_feedback(sticky, merged) == merged
+
+
 def test_test_failure_feedback_fed_to_model_is_trimmed(tmp_path: Path):
     root = _repo_with_break(tmp_path)
     sites = sites_from_payload(_impact_payload())
@@ -1407,6 +1430,77 @@ def test_batch_retries_the_blamed_site_then_reverts_it(tmp_path: Path):
     assert second.status == SiteStatus.NEEDS_HUMAN and second.attempts == 3 and "reverted" in second.error
     assert "bad_call" in client.calls[4]["turns"][1].content  # the retry saw its rewrite and the failure
     assert "new_call(1)" in (root / "mod.py").read_text() and "old_call(2)" in (root / "two.py").read_text()
+
+
+def test_batch_retry_keeps_test_output_after_static_error(tmp_path: Path):
+    """After revert, a PatchError on attempt N must not erase Test output for attempt N+1."""
+    root, sites = _two_file_repo(tmp_path)
+    script = tmp_path / "check.py"
+    script.write_text(
+        "import pathlib, sys\n"
+        "lines = pathlib.Path('two.py').read_text().splitlines()\n"
+        "bad = [n for n, line in enumerate(lines, 1) if 'bad_call' in line]\n"
+        "if bad:\n"
+        "    print(f'  File \"two.py\", line {bad[0]}, in second')\n"
+        "    print(\"AttributeError: 'Client' object has no attribute 'bad_call'\")\n"
+        "    sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    # Allow the bad_call rewrite through static checks so the suite can blame it;
+    # on the first post-revert propose that looks fixed, fail static once.
+    fail_static = {"left": 1}
+
+    def cleared(_root: Path, site, patched: str) -> bool:
+        if "bad_call" in patched:
+            return True
+        if site.path == "two.py" and fail_static["left"] > 0:
+            fail_static["left"] -= 1
+            return False
+        return True
+
+    client = FakeModelClient(
+        responses=[
+            _edit("broken", "client.new_call(1)"),
+            "why",
+            _edit("second", "client.bad_call(2)"),
+            "why",
+            # Post-revert attempt: static fail (cleared → False), then a real fix.
+            _edit("second", "client.new_call(2)"),
+            _edit("second", "client.new_call(2)"),
+            "why",
+        ]
+    )
+    report = apply_sites(
+        sites,
+        ApplyConfig(
+            root=root,
+            settings=_settings(max_attempts=3),
+            write=True,
+            test_cmd=f"python3 {script} && {_EXERCISE}",
+            client=client,
+            site_cleared=cleared,
+        ),
+    )
+    first, second = report.results
+    assert first.status == SiteStatus.FIXED_VERIFIED, first.error
+    assert second.status == SiteStatus.FIXED_VERIFIED, second.error
+    # Propose calls: site1, why1, site2, why2, retry1 (test feedback), retry2 (sticky).
+    propose_users = [
+        call["turns"][1].content
+        for call in client.calls
+        if call["turns"] and "Previous attempt failed:" in call["turns"][1].content
+    ]
+    assert propose_users, "expected at least one retry propose"
+    # First post-revert propose carries the suite failure.
+    assert "Test output:" in propose_users[0]
+    assert "bad_call" in propose_users[0]
+    # Second post-revert propose (after static PatchError) must still see it.
+    assert len(propose_users) >= 2, [c["turns"][1].content[:200] for c in client.calls]
+    assert "Test output:" in propose_users[1], propose_users[1]
+    assert "bad_call" in propose_users[1]
+    assert "impact site still flagged after patch" in propose_users[1]
+    assert "new_call(1)" in (root / "mod.py").read_text()
+    assert "new_call(2)" in (root / "two.py").read_text()
 
 
 def test_dropped_argument_the_new_target_still_accepts_is_flagged(tmp_path: Path):

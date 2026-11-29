@@ -26,7 +26,11 @@ from conduit.apply.context import (
     name_uses,
     removed_names,
 )
-from conduit.apply.feedback import trim_test_feedback
+from conduit.apply.feedback import (
+    is_test_failure_feedback,
+    keep_test_failure_feedback,
+    trim_test_feedback,
+)
 from conduit.apply.inventory import (
     build_allowlist,
     build_inventory,
@@ -1008,11 +1012,17 @@ def _apply_one(
     attempts = used
     site_tokens = spent
     sink = sink if sink is not None else {}
+    # Suite failure from a batch revert (or a later per-site test fail) must stay
+    # in every propose until this site call ends — RecheckError / PatchError must
+    # not erase the Test output: section the model still needs after revert.
+    sticky_test = feedback if is_test_failure_feedback(feedback) else ""
     for attempt in range(used + 1, config.settings.max_attempts + 1):
         attempts = attempt
         remaining = config.settings.max_tokens_per_site - site_tokens
         if remaining <= 0:
-            last_error = _budget_exhausted_error(last_error)
+            last_error = _budget_exhausted_error(
+                keep_test_failure_feedback(sticky_test, last_error)
+            )
             break
         try:
             edit_text, used = _propose(
@@ -1048,6 +1058,7 @@ def _apply_one(
             tests_ok, test_err, record = _run_tests(config, site, patched)
             if not tests_ok:
                 feedback = trim_test_feedback(test_err or "tests failed")
+                sticky_test = feedback
                 last_error = feedback
                 continue
             why = ""
@@ -1103,26 +1114,30 @@ def _apply_one(
                 # attempt rarely does better, so it is handed off for review.
                 kind = "dict keys still do not match" if _KEYED.search(last_error) else "argument type still incompatible"
                 last_error = f"{kind} after one retry: " + last_error
+                last_error = keep_test_failure_feedback(sticky_test, last_error)
                 break
             mismatched |= _type_mismatches(exc.findings)
-            feedback = _with_earlier(last_error, exc.findings, earlier)
+            feedback = keep_test_failure_feedback(
+                sticky_test, _with_earlier(last_error, exc.findings, earlier)
+            )
             earlier.extend(text for text in exc.findings if text not in earlier)
         except PatchError as exc:
             last_error = str(exc)
-            feedback = last_error
+            feedback = keep_test_failure_feedback(sticky_test, last_error)
         except Exception as exc:  # noqa: BLE001 — surface to retry / needs-human
             last_error = str(exc)
-            feedback = last_error
+            feedback = keep_test_failure_feedback(sticky_test, last_error)
 
     sink["tokens"] = site_tokens
+    error = last_error.split("\nNew release signatures", 1)[0].split("\nWhat it requires", 1)[0]
+    error = keep_test_failure_feedback(sticky_test, error) if sticky_test else error
     return SiteResult(
         site=site,
         status=SiteStatus.NEEDS_HUMAN,
         why="",
         diff=last_diff,
         attempts=attempts,
-        error=last_error.split("\nNew release signatures", 1)[0].split("\nWhat it requires", 1)[0]
-        or "max attempts exhausted",
+        error=error or "max attempts exhausted",
         context=pack,
     )
 
