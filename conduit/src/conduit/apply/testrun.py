@@ -15,6 +15,7 @@ package, test or runner name beyond pytest's own report formats.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -29,8 +30,52 @@ from pathlib import Path
 from typing import Any
 
 FAILING = ("failed", "error")
+#: Shell / OS exit codes when the test command never started.
+_SPAWN_EXIT = frozenset({126, 127})
 _SUMMARY = re.compile(r"^(FAILED|ERROR) (\S+)(?: - .*)?$", re.M)
 _SCRATCH_IGNORE = (".git", ".venv", "venv", "__pycache__", ".pytest_cache", "node_modules")
+
+
+def command_could_not_run(
+    *,
+    exit_code: int | None = None,
+    output: str = "",
+    error: BaseException | None = None,
+) -> bool:
+    """True when the test command never started (not a real test failure).
+
+    Exit 126 (not executable) and 127 (not found), plus spawn
+    ``FileNotFoundError`` / related ``OSError``. A normal failing suite
+    (exit 1 with assertion output) is False — even if the log mentions
+    ``not found``.
+    """
+    del output  # note helper uses stderr text; detection is by exit/spawn only
+    if error is not None:
+        if isinstance(error, FileNotFoundError):
+            return True
+        if isinstance(error, OSError) and getattr(error, "errno", None) in {
+            errno.ENOENT,
+            errno.EACCES,
+            errno.ENOEXEC,
+            errno.EISDIR,
+        }:
+            return True
+    return exit_code in _SPAWN_EXIT
+
+
+def command_could_not_run_note(output: str = "", error: BaseException | None = None) -> str:
+    """JSON/report note: ``test command could not run: <first useful line>``."""
+    line = ""
+    for raw in (output or "").splitlines():
+        text = raw.strip()
+        if text:
+            line = text
+            break
+    if not line and error is not None:
+        line = f"{type(error).__name__}: {error}"
+    if not line:
+        line = "command failed to start"
+    return f"test command could not run: {line}"
 
 
 @dataclass
@@ -72,6 +117,11 @@ class Baseline:
     def usable(self) -> bool:
         """Per-test results exist (a bare exit code says nothing about which test)."""
         return self.source != "exit-code" and bool(self.outcomes)
+
+    @property
+    def command_unrunnable(self) -> bool:
+        """The baseline command never started (exit 126/127), so it cannot judge fixes."""
+        return command_could_not_run(exit_code=self.exit_code)
 
     @property
     def failing(self) -> set[str]:
@@ -169,7 +219,15 @@ def run_tests(command: str, cwd: Path, env: dict[str, str] | None = None) -> Tes
         # A file put back within the same second at the same size would load a
         # stale .pyc of the rewrite: keep bytecode out of the scratch tree.
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        proc = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, check=False, env=env)
+        try:
+            proc = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, check=False, env=env)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            return TestRun(exit_code=127, output=str(exc), outcomes={}, details={}, source="exit-code")
+        except OSError as exc:
+            if getattr(exc, "errno", None) in {errno.ENOENT, errno.EACCES, errno.ENOEXEC, errno.EISDIR}:
+                code = 126 if exc.errno in {errno.EACCES, errno.ENOEXEC, errno.EISDIR} else 127
+                return TestRun(exit_code=code, output=str(exc), outcomes={}, details={}, source="exit-code")
+            raise
         output = ((proc.stdout or "") + (proc.stderr or "")).strip()
         outcomes: dict[str, str] = {}
         details: dict[str, str] = {}
