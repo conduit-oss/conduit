@@ -205,17 +205,32 @@ def splice_edit_with_span(
 
 
 def add_imports(source: str, new_imports: tuple[str, ...]) -> str:
-    """Insert import lines after the existing import block; skip duplicates."""
+    """Insert import lines after the existing import block; skip duplicates.
+
+    When a new ``from`` import binds a name, that bound name is removed from any
+    older ``from <same top-level package>... import`` statement (the whole
+    statement is dropped if it becomes empty). Matching uses the bound name
+    (``as`` alias when present), so a moved-module remapping does not leave a
+    stale import beside the new one.
+    """
     if not new_imports:
         return source
-    existing = {_normalize_import(line) for line in _import_lines(source)}
-    to_add: list[str] = []
+    incoming: list[str] = []
     for line in new_imports:
         cleaned = line.strip()
         if not cleaned:
             continue
         if not cleaned.startswith(("import ", "from ")):
             raise PatchError(f"not an import line: {cleaned!r}")
+        incoming.append(cleaned)
+    if not incoming:
+        return source
+    # Drop superseded names first so a duplicate new line that replaced an older
+    # same-package binding is re-inserted below instead of vanishing entirely.
+    source = _drop_superseded_from_imports(source, incoming)
+    existing = {_normalize_import(line) for line in _import_lines(source)}
+    to_add: list[str] = []
+    for cleaned in incoming:
         key = _normalize_import(cleaned)
         if key in existing:
             continue
@@ -227,6 +242,63 @@ def add_imports(source: str, new_imports: tuple[str, ...]) -> str:
     insert_at = _import_block_end(source)
     block = "".join(item + "\n" for item in to_add)
     return "".join(lines[:insert_at]) + block + "".join(lines[insert_at:])
+
+
+def _new_from_bindings(new_imports: list[str]) -> dict[str, set[str]]:
+    """Map top-level package → bound names introduced by new ``from`` imports."""
+    out: dict[str, set[str]] = {}
+    for line in new_imports:
+        try:
+            tree = ast.parse(line)
+        except SyntaxError:
+            continue
+        if len(tree.body) != 1 or not isinstance(tree.body[0], ast.ImportFrom):
+            continue
+        stmt = tree.body[0]
+        if stmt.level or not stmt.module:
+            continue
+        top = stmt.module.split(".", 1)[0]
+        bucket = out.setdefault(top, set())
+        for alias in stmt.names:
+            if alias.name == "*":
+                continue
+            bucket.add(alias.asname or alias.name)
+    return out
+
+
+def _drop_superseded_from_imports(source: str, new_imports: list[str]) -> str:
+    """Remove newly bound names from older same-package ``from`` imports."""
+    bindings = _new_from_bindings(new_imports)
+    if not bindings:
+        return source
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    lines = source.splitlines(keepends=True)
+    for stmt in sorted(
+        (node for node in tree.body if isinstance(node, ast.ImportFrom)),
+        key=lambda node: node.lineno,
+        reverse=True,
+    ):
+        if stmt.level or not stmt.module or stmt.module == "__future__":
+            continue
+        bound_new = bindings.get(stmt.module.split(".", 1)[0])
+        if not bound_new or any(alias.name == "*" for alias in stmt.names):
+            continue
+        kept = [alias for alias in stmt.names if (alias.asname or alias.name) not in bound_new]
+        if len(kept) == len(stmt.names):
+            continue
+        start = stmt.lineno - 1
+        end = stmt.end_lineno or stmt.lineno
+        if kept:
+            text = ast.unparse(ast.ImportFrom(module=stmt.module, names=kept, level=stmt.level))
+            ending = lines[end - 1][len(lines[end - 1].rstrip("\r\n")) :] or "\n"
+            indent = lines[start][: stmt.col_offset]
+            lines[start:end] = [indent + text + ending]
+        else:
+            del lines[start:end]
+    return "".join(lines)
 
 
 def unified_diff_for(path: str, before: str, after: str) -> str:

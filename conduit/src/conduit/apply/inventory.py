@@ -149,9 +149,12 @@ def unknown_sdk_imports(
                     add(module)
                     continue
                 dotted = f"{module}.{alias.name}" if module else alias.name
-                # Accept the fully-qualified name, a re-export on the package root,
-                # or the bare leaf when the allowlist listed it that way.
-                if dotted in names or alias.name in names or f"{top}.{alias.name}" in names:
+                # Accept the fully-qualified name, or the bare leaf when the
+                # allowlist listed it that way. The package-root shortcut
+                # (``acmesdk.X`` for ``from acmesdk import X``) is ``dotted``
+                # when ``module == top``; do not accept a root re-export as cover
+                # for a submodule import like ``from acmesdk.errors import X``.
+                if dotted in names or alias.name in names:
                     continue
                 add(dotted)
     return unknown
