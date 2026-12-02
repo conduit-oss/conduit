@@ -915,10 +915,69 @@ class _Resolver:
             return cached
         if rel in self._binding_stack:
             return self._bindings.get(rel, {})
+        if rel not in self.units:
+            return {}
+
+        # Explicit stack so cyclic and deep (~thousands) import graphs finish
+        # without RecursionError. Frame: (module, deps_expanded).
+        stack: list[tuple[str, bool]] = [(rel, False)]
+        while stack:
+            current, expanded = stack.pop()
+            if current not in self.units:
+                continue
+            cached = self._bindings.get(current)
+            if cached is not None and current not in self._binding_stack:
+                continue
+            if not expanded:
+                if current in self._binding_stack:
+                    # Cycle: callers already see the partial placeholder.
+                    continue
+                self._binding_stack.add(current)
+                self._bindings[current] = {}
+                stack.append((current, True))
+                for dep in self._import_deps(current):
+                    dep_cached = self._bindings.get(dep)
+                    if dep_cached is not None and dep not in self._binding_stack:
+                        continue
+                    if dep in self._binding_stack:
+                        continue
+                    stack.append((dep, False))
+                continue
+            result = self._bindings.setdefault(current, {})
+            self._populate_module_bindings(current, result)
+            self._binding_stack.discard(current)
+            self._bindings[current] = result
+
+        return self._bindings.get(rel, {})
+
+    def _import_deps(self, rel: str) -> list[str]:
+        """Project modules ``rel`` imports, for iterative binding order."""
+        unit = self.units.get(rel)
+        if unit is None:
+            return []
+        found: list[str] = []
+        seen: set[str] = set()
+
+        def _add(target: str | None) -> None:
+            if target and target != rel and target not in seen:
+                seen.add(target)
+                found.append(target)
+
+        for raw in unit.imports:
+            dotted = _absolute_module(rel, raw.level, raw.module)
+            if not dotted:
+                continue
+            target = self._lookup_module(rel, dotted)
+            _add(target)
+            if not raw.imported or raw.imported == "*":
+                continue
+            parent = _dotted(target) if target else ""
+            sub_key = f"{parent}.{raw.imported}" if parent else f"{dotted}.{raw.imported}"
+            _add(self.index.lookup(sub_key) if target else self._lookup_module(rel, sub_key))
+        return found
+
+    def _populate_module_bindings(self, rel: str, result: dict[str, Binding]) -> None:
         unit = self.units[rel]
-        self._binding_stack.add(rel)
-        result: dict[str, Binding] = {}
-        self._bindings[rel] = result
         events: list[tuple[int, int, str, object]] = []
         for index, raw in enumerate(unit.imports):
             events.append((raw.lineno, index, "import", raw))
@@ -939,9 +998,6 @@ class _Resolver:
                     self._bind_star(raw, rel, result)
                     continue
                 result[raw.local] = self._resolve_import(raw, rel)
-        self._binding_stack.discard(rel)
-        self._bindings[rel] = result
-        return result
 
     def _lookup_module(self, rel: str, dotted: str) -> str | None:
         """Project file for an import.
