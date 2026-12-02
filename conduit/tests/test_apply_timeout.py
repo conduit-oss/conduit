@@ -1,7 +1,7 @@
 """Apply time limit keeps partial work and still emits a report.
 
-Made-up ``acmesdk`` / ``acmekit`` fixtures only. A slow model step forces the
-wall-clock budget; accepted rewrites stay on disk as not verified.
+Made-up ``acmesdk`` / ``acmekit`` fixtures only. A fake slow model step forces
+the wall-clock budget; accepted rewrites stay on disk as not verified.
 """
 
 from __future__ import annotations
