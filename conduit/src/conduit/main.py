@@ -317,6 +317,19 @@ def apply_cmd(
         help="JSON from `conduit baseline`: tests already failing on the base "
         "state are reported, not blamed on a fix",
     ),
+    time_limit: Optional[float] = typer.Option(
+        None,
+        "--time-limit",
+        help="Wall-clock seconds for the whole apply; on timeout keep partial "
+        "edits and still emit the report with status=timeout",
+    ),
+    targeted_tests: bool = typer.Option(
+        True,
+        "--targeted-tests/--no-targeted-tests",
+        help="During retries, run only tests that cover changed lines "
+        "(from the baseline line-hit map). Final verdict always uses the full suite. "
+        "Disable to compare baseline wall time without the map pass.",
+    ),
     json_out: bool = typer.Option(False, "--json", help="Machine-readable report"),
 ) -> None:
     """Fix impact call sites with a Token Factory chat-completions model.
@@ -386,6 +399,8 @@ def apply_cmd(
             fixtures=fixture_root,
             allow_network=fixture_root is None,
             baseline=base_state,
+            time_limit_seconds=time_limit,
+            targeted_tests=targeted_tests,
         ),
     )
     if json_out:
@@ -427,6 +442,11 @@ def baseline_cmd(
         "--ref",
         help="Git ref of the base code (default: the working tree as it is)",
     ),
+    collect_line_hits: bool = typer.Option(
+        True,
+        "--collect-line-hits/--no-collect-line-hits",
+        help="Record per-test line hits for targeted apply retries (default on)",
+    ),
 ) -> None:
     """Record which tests pass and fail on the PR's base state.
 
@@ -440,7 +460,7 @@ def baseline_cmd(
 
     root = _resolve_root(path)
     try:
-        result = record_baseline(test_cmd, root, ref)
+        result = record_baseline(test_cmd, root, ref, collect_line_hits=collect_line_hits)
     except (OSError, subprocess.CalledProcessError) as exc:
         console.print(f"[red]Could not run the baseline:[/red] {exc}")
         raise typer.Exit(2) from exc

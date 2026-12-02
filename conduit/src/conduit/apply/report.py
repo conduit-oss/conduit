@@ -33,6 +33,12 @@ def format_report(report: ApplyReport, *, include_context: bool = False) -> str:
         lines.append("flaky, not ours: " + ", ".join(report.flaky))
     if report.trace_note:
         lines.append(report.trace_note)
+    if report.suite_blocked:
+        lines.append(report.suite_blocked)
+    if report.timed_out:
+        lines.append("status: timeout")
+    if report.test_scope:
+        lines.append(f"test_scope: {report.test_scope}")
     if report.retest_runs:
         lines.append(
             f"retests: {report.retest_runs} extra test run"

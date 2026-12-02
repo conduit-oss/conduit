@@ -21,7 +21,7 @@ from conduit.apply.context import build_context_pack
 from conduit.apply.engine import ApplyConfig, apply_sites
 from conduit.apply.impact_input import sites_from_payload
 from conduit.apply.models import SiteStatus
-from conduit.apply.splice import PatchError, parse_model_edit, splice_edit
+from conduit.apply.splice import PatchError, add_imports, parse_model_edit, splice_edit
 from conduit.main import app
 
 
@@ -248,6 +248,82 @@ def test_splice_adds_imports_without_duplicates(tmp_path: Path):
     patched, _diff = splice_edit(pack, edit)
     assert patched.count("import helper") == 1
     assert "import os" in patched
+
+
+def test_add_imports_drops_stale_same_package_name_on_move():
+    """Moved-module remapping must not leave the old submodule import behind."""
+    before = textwrap.dedent(
+        """\
+        from acmesdk.errors import RateLimitError
+
+
+        def run():
+            raise RateLimitError()
+        """
+    )
+    after = add_imports(
+        before,
+        ("from acmesdk.exceptions import APITimeoutError, RateLimitError",),
+    )
+    lines = [line for line in after.splitlines() if line.startswith("from ")]
+    assert lines == ["from acmesdk.exceptions import APITimeoutError, RateLimitError"]
+    assert "acmesdk.errors" not in after
+
+
+def test_add_imports_drops_stale_aliased_same_package_name():
+    before = textwrap.dedent(
+        """\
+        from acmesdk.errors import RateLimitError as RLE
+
+
+        def run():
+            raise RLE()
+        """
+    )
+    after = add_imports(before, ("from acmesdk.exceptions import RateLimitError as RLE",))
+    lines = [line for line in after.splitlines() if line.startswith("from ")]
+    assert lines == ["from acmesdk.exceptions import RateLimitError as RLE"]
+    assert "acmesdk.errors" not in after
+
+
+def test_add_imports_keeps_other_names_on_partial_move():
+    before = textwrap.dedent(
+        """\
+        from acmesdk.errors import RateLimitError, AuthError
+
+
+        def run():
+            raise RateLimitError()
+        """
+    )
+    after = add_imports(before, ("from acmesdk.exceptions import RateLimitError",))
+    lines = [line for line in after.splitlines() if line.startswith("from ")]
+    assert lines == [
+        "from acmesdk.errors import AuthError",
+        "from acmesdk.exceptions import RateLimitError",
+    ]
+
+
+def test_add_imports_leaves_unrelated_package_untouched():
+    before = textwrap.dedent(
+        """\
+        from acmesdk.errors import RateLimitError
+        from otherkit.errors import RateLimitError as OtherLimit
+
+
+        def run():
+            raise RateLimitError()
+        """
+    )
+    after = add_imports(
+        before,
+        ("from acmesdk.exceptions import APITimeoutError, RateLimitError",),
+    )
+    lines = [line for line in after.splitlines() if line.startswith("from ")]
+    assert lines == [
+        "from otherkit.errors import RateLimitError as OtherLimit",
+        "from acmesdk.exceptions import APITimeoutError, RateLimitError",
+    ]
 
 
 def test_retry_on_test_failure_then_needs_human(tmp_path: Path):

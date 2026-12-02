@@ -407,6 +407,38 @@ def test_unknown_sdk_imports_and_feedback_helpers(tmp_path: Path):
     assert "Client" in text or "Widget" in text
 
 
+def test_unknown_sdk_imports_rejects_stale_submodule_despite_root_reexport():
+    """Root re-export must not bless ``from acmesdk.errors import X`` when errors is gone."""
+    allowlist = [
+        "acmesdk",
+        "acmesdk.RateLimitError",
+        "acmesdk.exceptions",
+        "acmesdk.exceptions.RateLimitError",
+        "acmesdk.exceptions.APITimeoutError",
+    ]
+    assert unknown_sdk_imports(
+        "from acmesdk.errors import RateLimitError\n",
+        "acmesdk",
+        allowlist,
+    ) == ["acmesdk.errors.RateLimitError"]
+    assert (
+        unknown_sdk_imports(
+            "from acmesdk import RateLimitError\n",
+            "acmesdk",
+            allowlist,
+        )
+        == []
+    )
+    assert (
+        unknown_sdk_imports(
+            "from acmesdk.exceptions import RateLimitError\n",
+            "acmesdk",
+            allowlist,
+        )
+        == []
+    )
+
+
 def test_imports_failure_after_retries_exhausted(tmp_path: Path):
     site_pkgs = _acmekit(tmp_path)
     root = _repo(tmp_path)

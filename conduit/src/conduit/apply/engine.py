@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import errno
 import os
 import re
 import shutil
@@ -48,7 +49,23 @@ from conduit.apply.splice import (
     unified_diff_for,
 )
 from conduit.apply.signatures import _modules, literal_value, new_release_wheel, signatures_for
-from conduit.apply.testrun import Baseline, describe_preexisting, focus, isolate_pytest, judge, run_tests
+from conduit.apply.testmap import (
+    LineHitMap,
+    changed_line_numbers,
+    importing_test_files,
+    module_names_for_paths,
+)
+from conduit.apply.testrun import (
+    Baseline,
+    command_could_not_run,
+    command_could_not_run_note,
+    describe_preexisting,
+    focus,
+    isolate_pytest,
+    judge,
+    run_tests,
+    select_pytest,
+)
 from conduit.apply.change_why import caught, caught_keys, change_why
 from conduit.apply.dropped import DROPPED, content_dropped, import_swap_why
 from conduit.apply.producers import repo_producers
@@ -110,6 +127,12 @@ class ApplyConfig:
     #: Per-test outcomes on the PR's base state; tests that failed there do not
     #: count against a rewrite (see ``conduit.apply.testrun``).
     baseline: Baseline | None = None
+    #: Wall-clock budget for the whole apply. When hit, partial work is kept and
+    #: the report is still produced with ``status: "timeout"``.
+    time_limit_seconds: float | None = None
+    #: When True (default), retry loops use the baseline line-hit map to run only
+    #: tests that cover changed lines. The final verdict always uses the full suite.
+    targeted_tests: bool = True
 
 
 @dataclass
@@ -135,6 +158,15 @@ class ApplyReport:
     flaky: list[str] = field(default_factory=list)
     #: Set when the traced run failed and the pass/fail run did not.
     trace_note: str = ""
+    #: Why the test command never started (exit 126/127 or spawn error). Empty when
+    #: the suite actually ran. Kept rewrites stay unverified / not covered.
+    suite_blocked: str = ""
+    #: True when ``time_limit_seconds`` stopped the run; partial edits are kept.
+    timed_out: bool = False
+    #: ``"timeout"`` when timed out; otherwise empty (success/failure from sites).
+    status: str = ""
+    #: How the last non-final ``_check`` chose tests: ``full`` or ``targeted``.
+    test_scope: str = ""
 
     @property
     def preexisting_note(self) -> str:
@@ -149,6 +181,12 @@ class ApplyReport:
                 for status in SiteStatus
             },
         }
+        if self.status:
+            data["status"] = self.status
+        if self.timed_out:
+            data["timed_out"] = True
+        if self.test_scope:
+            data["test_scope"] = self.test_scope
         if self.model_calls:
             data["model_calls"] = [dict(item) for item in self.model_calls]
         if self.preexisting is not None:
@@ -162,6 +200,8 @@ class ApplyReport:
             data["flaky"] = list(self.flaky)
         if self.trace_note:
             data["trace_note"] = self.trace_note
+        if self.suite_blocked:
+            data["suite_blocked"] = self.suite_blocked
         return data
 
 
@@ -213,6 +253,7 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
     another site's rewrite is retried on that rewrite, with the finding as
     feedback, before the tests run. Tests see the whole migration at once, so
     an import every module needs no longer fails each site on its own."""
+    started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="conduit-apply-batch-") as tmp:
         scratch = Path(tmp) / "tree"
         shutil.copytree(config.root, scratch, ignore=shutil.ignore_patterns(*_SCRATCH_IGNORE))
@@ -231,7 +272,20 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
         for site in ordered:
             if id(site) not in covered and not site.via_wrapper:
                 routes.upcoming[id(site)] = (site, texts.get(id(site), ""))
-        for site in ordered:
+        remaining = list(ordered)
+        while remaining:
+            if _mark_timed_out(config, started, report):
+                for rest in remaining:
+                    ranks.append(rank[id(rest)])
+                    report.results.append(
+                        SiteResult(
+                            site=rest,
+                            status=SiteStatus.SKIPPED,
+                            why="apply stopped: time limit",
+                        )
+                    )
+                break
+            site = remaining.pop(0)
             routes.upcoming.pop(id(site), None)
             ranks.append(rank[id(site)])
             if id(site) in covered:
@@ -257,14 +311,23 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             report.results.append(result or SiteResult(site=site, status=SiteStatus.SKIPPED, why="line rewritten by an earlier fix in this file"))
             if result is not None and result.status == SiteStatus.FIXED_UNVERIFIED:
                 accepted[id(site)] = sink
-        _retry_routed(work, client, report, originals, texts_of, slots)
-        _drop_traced_reads(work, report, originals, texts_of, slots)
-        _final_recheck(config, scratch, report, originals, texts_of, slots, accepted, work, client)
+        if not report.timed_out:
+            _retry_routed(work, client, report, originals, texts_of, slots)
+            _drop_traced_reads(work, report, originals, texts_of, slots)
+            _final_recheck(config, scratch, report, originals, texts_of, slots, accepted, work, client)
         failure = ""
         stashed: dict[str, str] = {}
         checked_flakes = False
         for _round in range(config.settings.max_attempts + 1):
-            ok, output = _check(config, scratch, report, lines)
+            if _mark_timed_out(config, started, report):
+                failure = ""
+                break
+            ok, output = _check(config, scratch, report, lines, accepted=accepted, originals=originals, final=False)
+            if report.suite_blocked:
+                # Command never started (or baseline already couldn't): keep
+                # rewrites, do not model-retry or bisect.
+                failure = ""
+                break
             if ok or not accepted:
                 failure = "" if ok else output
                 break
@@ -291,6 +354,9 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 blamed = list(accepted)
             if not blamed or _round == config.settings.max_attempts:
                 break
+            if _mark_timed_out(config, started, report):
+                failure = ""
+                break
             for key in blamed:
                 sink = accepted.pop(key)
                 site = sink["site"]
@@ -314,24 +380,44 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                     _rebuild(scratch, originals, accepted, texts_of, site.path)
                     report.results[slots[key]] = _reverted(result or report.results[slots[key]], site, note)
             _retry_routed(work, client, report, originals, texts_of, slots)
-        _retry_routed(work, client, report, originals, texts_of, slots)
-        _drop_traced_reads(work, report, originals, texts_of, slots)
-        if _final_recheck(config, scratch, report, originals, texts_of, slots, accepted, work, client) and accepted and not failure:
-            ok, output = _check(config, scratch, report, lines)
-            failure = "" if ok else output
-            if failure and _absorb_blocked_import(output, report, scratch, originals, accepted, slots, lines, stashed):
+        if not report.timed_out:
+            _retry_routed(work, client, report, originals, texts_of, slots)
+            _drop_traced_reads(work, report, originals, texts_of, slots)
+        # Final verdict: always the full suite. Targeted runs only guide retries.
+        if accepted and not report.suite_blocked and not report.timed_out:
+            _final_recheck(config, scratch, report, originals, texts_of, slots, accepted, work, client)
+        if accepted and not report.suite_blocked and not report.timed_out:
+            ok, output = _check(
+                config, scratch, report, lines, accepted=accepted, originals=originals, final=True
+            )
+            if report.suite_blocked:
                 failure = ""
-        if failure and accepted:
+            else:
+                failure = "" if ok else output
+                if failure and _absorb_blocked_import(
+                    output, report, scratch, originals, accepted, slots, lines, stashed
+                ):
+                    failure = ""
+        if failure and accepted and not report.suite_blocked and not report.timed_out:
             blamed = _blame(failure, scratch, accepted)
             if blamed:
                 # These were retried above and the failure still names them.
                 _drop_sites(scratch, originals, accepted, texts_of, slots, report, blamed, failure)
-                ok, output = _check(config, scratch, report, lines) if accepted else (True, "")
-                if ok and accepted and _final_recheck(config, scratch, report, originals, texts_of, slots, accepted, work, client) and accepted:
-                    # A rewrite that leaned on a reverted one was dropped too: confirm the rest again.
-                    ok, output = _check(config, scratch, report, lines)
-                failure = "" if ok else output
-            if failure and accepted:
+                ok, output = (
+                    _check(config, scratch, report, lines, accepted=accepted, originals=originals, final=True)
+                    if accepted
+                    else (True, "")
+                )
+                if report.suite_blocked:
+                    failure = ""
+                else:
+                    if ok and accepted and _final_recheck(config, scratch, report, originals, texts_of, slots, accepted, work, client) and accepted:
+                        # A rewrite that leaned on a reverted one was dropped too: confirm the rest again.
+                        ok, output = _check(
+                            config, scratch, report, lines, accepted=accepted, originals=originals, final=True
+                        )
+                    failure = "" if ok or report.suite_blocked else output
+            if failure and accepted and not report.suite_blocked and not report.timed_out:
                 # A held-back site, or a failure the traceback does not locate,
                 # must not take the other rewrites with it.
                 failure = _separate_failures(
@@ -339,7 +425,7 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 )
         for path, text in stashed.items():
             _write_file(scratch, path, text)
-        if accepted and not failure:
+        if accepted and not failure and not report.suite_blocked and not report.timed_out:
             report.trace_note = _cover(config, scratch, lines)
         for key in accepted:
             done = report.results[slots[key]]
@@ -349,6 +435,15 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 continue
             why = _why_when_uncalled(accepted, key) or done.why
             site = accepted[key]["site"]
+            if report.suite_blocked or report.timed_out:
+                # Suite never ran / apply stopped: keep the rewrite, never verified.
+                note = report.suite_blocked or "apply stopped: time limit; rewrite not verified"
+                if why and why not in note:
+                    note = f"{note} {why}"
+                report.results[slots[key]] = replace(
+                    done, status=SiteStatus.FIXED_NOT_COVERED, why=note, error=""
+                )
+                continue
             note = lines.gaps.get(site.path, "")
             review = _review_drops(originals.get(site.path, ""), _read(scratch / site.path), site.line)
             kw = [name for name in (done.dropped or []) if repr(name) not in (review or "")]
@@ -395,9 +490,17 @@ def _read(path: Path) -> str:
         return ""
 
 
-def _run_cmd(command: str, cwd: Path, env: dict[str, str] | None = None) -> tuple[bool, str]:
-    proc = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, check=False, env=env)
-    return proc.returncode == 0, ((proc.stdout or "") + (proc.stderr or "")).strip()
+def _run_cmd(command: str, cwd: Path, env: dict[str, str] | None = None) -> tuple[bool, str, int]:
+    try:
+        proc = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, check=False, env=env)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        return False, str(exc), 127
+    except OSError as exc:
+        if getattr(exc, "errno", None) in {errno.ENOENT, errno.EACCES, errno.ENOEXEC, errno.EISDIR}:
+            code = 126 if exc.errno in {errno.EACCES, errno.ENOEXEC, errno.EISDIR} else 127
+            return False, str(exc), code
+        raise
+    return proc.returncode == 0, ((proc.stdout or "") + (proc.stderr or "")).strip(), proc.returncode
 
 
 @dataclass
@@ -414,26 +517,125 @@ class _Lines:
     gaps: dict[str, str] = field(default_factory=dict)
 
 
-def _check(config: ApplyConfig, scratch: Path, report: ApplyReport, lines: _Lines | None = None) -> tuple[bool, str]:
+def _mark_suite_blocked(report: ApplyReport, output: str, exit_code: int | None = None) -> bool:
+    """Record ``suite_blocked`` when the test command never started. True if so."""
+    if not command_could_not_run(exit_code=exit_code, output=output):
+        return False
+    report.suite_blocked = report.suite_blocked or command_could_not_run_note(output)
+    report.new_failures = ["(test command)"]
+    report.missing = []
+    return True
+
+
+def _mark_timed_out(config: ApplyConfig, started: float, report: ApplyReport) -> bool:
+    """True when the wall-clock budget is spent; stamps the report once."""
+    limit = config.time_limit_seconds
+    if limit is None or limit <= 0:
+        return False
+    if (time.monotonic() - started) < limit and not report.timed_out:
+        return False
+    report.timed_out = True
+    report.status = "timeout"
+    return True
+
+
+def _line_hits(config: ApplyConfig) -> LineHitMap:
+    if config.baseline is None:
+        return LineHitMap()
+    return config.baseline.line_hits
+
+
+def _targeted_command(
+    config: ApplyConfig,
+    scratch: Path,
+    accepted: dict[int, dict[str, Any]],
+    originals: dict[str, str],
+) -> tuple[str | None, str]:
+    """Narrowed pytest command for retry loops, or ``(None, reason)`` to use full."""
+    if not config.targeted_tests:
+        return None, "disabled"
+    cov = _line_hits(config)
+    if not cov.collected and not cov.lines:
+        return None, "map-missing"
+    changes: dict[str, set[int]] = {}
+    for sink in accepted.values():
+        site = sink["site"]
+        before = originals.get(site.path, "")
+        after = _read(scratch / site.path)
+        linenos = changed_line_numbers(before, after)
+        if linenos:
+            changes.setdefault(site.path.replace("\\", "/"), set()).update(linenos)
+    nodes = cov.tests_for_changes(changes)
+    modules = module_names_for_paths(set(changes))
+    for prefix in importing_test_files(scratch, modules):
+        if prefix not in nodes and not any(n.startswith(prefix) for n in nodes):
+            nodes.append(prefix)
+    if not nodes:
+        return None, "no-matching-tests"
+    narrowed = select_pytest(config.test_cmd or "", nodes)
+    if not narrowed:
+        return None, "not-pytest"
+    return narrowed, "targeted"
+
+
+def _check(
+    config: ApplyConfig,
+    scratch: Path,
+    report: ApplyReport,
+    lines: _Lines | None = None,
+    *,
+    accepted: dict[int, dict[str, Any]] | None = None,
+    originals: dict[str, str] | None = None,
+    final: bool = True,
+) -> tuple[bool, str]:
     """Run the tests without the line recorder.
 
     Pass/fail matches the baseline, which is also recorded without it. A tracer
     on only one of the two runs makes a tight timing test fail after the fix
     and pass on the base. Executed lines are a separate run (see ``_cover``) and
     do not decide this result. Without a baseline, the exit code decides. With
-    one, only failures that did not already happen on the base count."""
+    one, only failures that did not already happen on the base count. When the
+    command never starts (exit 126/127 or spawn error), ``suite_blocked`` is set
+    and the caller must keep rewrites rather than revert them.
+
+    Retry loops may pass ``final=False`` to run a targeted subset from the
+    baseline line-hit map. The final verdict always uses the full suite.
+    """
     del lines  # executed lines are recorded later, on their own run
     env = dict(os.environ)
+    command = config.test_cmd or ""
+    scope = "full"
+    if not final and accepted is not None and originals is not None:
+        narrowed, reason = _targeted_command(config, scratch, accepted, originals)
+        if narrowed:
+            command = narrowed
+            scope = "targeted"
+        else:
+            scope = f"full({reason})"
+    if not final:
+        report.test_scope = scope
     if config.baseline is None:
-        ok, output = _run_cmd(config.test_cmd or "", scratch, env)
+        ok, output, code = _run_cmd(command, scratch, env)
         report.missing = []
+        if _mark_suite_blocked(report, output, code):
+            return False, output
     else:
-        run = run_tests(config.test_cmd or "", scratch, env)
+        run = run_tests(command, scratch, env)
+        if _mark_suite_blocked(report, run.output, run.exit_code):
+            report.preexisting = []
+            return False, run.output
+        # Targeted runs are incomplete vs the baseline; judge only new failures
+        # among the tests that actually ran (ignore "missing" from the full map).
         verdict = judge(run, config.baseline)
         report.preexisting = verdict.preexisting
-        report.missing = list(verdict.missing)
-        report.new_failures = verdict.new + verdict.missing
-        ok, output = verdict.passed, ("" if verdict.passed else focus(run, verdict))
+        if scope.startswith("targeted"):
+            report.missing = []
+            report.new_failures = list(verdict.new)
+            ok, output = (not verdict.new), ("" if not verdict.new else focus(run, verdict))
+        else:
+            report.missing = list(verdict.missing)
+            report.new_failures = verdict.new + verdict.missing
+            ok, output = verdict.passed, ("" if verdict.passed else focus(run, verdict))
     if not ok and not output:
         # A failing command that prints nothing is still a failure. An empty
         # string would skip the separation step and keep every rewrite.
@@ -455,7 +657,7 @@ def _cover(config: ApplyConfig, scratch: Path, lines: _Lines) -> str:
     outcomes: dict[str, str] = {}
     with recording(scratch, lines.paths, env) as record:
         if config.baseline is None:
-            _ok, output = _run_cmd(config.test_cmd, scratch, env)
+            _ok, output, _code = _run_cmd(config.test_cmd, scratch, env)
         else:
             run = run_tests(config.test_cmd, scratch, env)
             output = run.output

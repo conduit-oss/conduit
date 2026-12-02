@@ -73,6 +73,29 @@ def iter_pip_manifests(root: Path, *, scope: str = "main") -> list[Path]:
     return found
 
 
+def _read_manifest_text(path: Path) -> str | None:
+    """Decode a manifest without raising on non-UTF-8 bytes.
+
+    BOMs select utf-8-sig / utf-16 LE / utf-16 BE. Otherwise try UTF-8, then
+    latin-1 (never crashes; every byte is valid latin-1).
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+        try:
+            return data.decode("utf-16")
+        except UnicodeDecodeError:
+            return data.decode("utf-16", errors="replace")
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data.decode("utf-8-sig", errors="replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
 def _parse_requirements_lines(text: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for line in text.splitlines():
@@ -147,27 +170,28 @@ def read_installed_by_ecosystem(root: Path) -> dict[str, dict[str, str]]:
                 bucket[key] = val
 
     for req in iter_pip_manifests(root, scope="main"):
-        try:
-            text = req.read_text(encoding="utf-8")
-        except OSError:
+        text = _read_manifest_text(req)
+        if text is None:
             continue
         _put("pypi", _parse_requirements_lines(text), overwrite=False)
 
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
-        _put(
-            "pypi",
-            _parse_pyproject_deps(pyproject.read_text(encoding="utf-8")),
-            overwrite=False,
-        )
+        text = _read_manifest_text(pyproject)
+        if text is not None:
+            _put("pypi", _parse_pyproject_deps(text), overwrite=False)
 
     pkg = root / "package.json"
     if pkg.is_file():
-        _put("npm", _parse_package_json_deps(pkg.read_text(encoding="utf-8")))
+        text = _read_manifest_text(pkg)
+        if text is not None:
+            _put("npm", _parse_package_json_deps(text))
 
     gomod = root / "go.mod"
     if gomod.is_file():
-        _put("go", _parse_go_mod(gomod.read_text(encoding="utf-8")))
+        text = _read_manifest_text(gomod)
+        if text is not None:
+            _put("go", _parse_go_mod(text))
 
     return by_eco
 
