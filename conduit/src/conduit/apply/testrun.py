@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from conduit.apply.testmap import LineHitMap, collecting, python_sources
+
 FAILING = ("failed", "error")
 #: Shell / OS exit codes when the test command never started.
 _SPAWN_EXIT = frozenset({126, 127})
@@ -112,6 +114,8 @@ class Baseline:
     source: str
     outcomes: dict[str, str]
     ref: str | None = None
+    #: Per-test line hits from the baseline run (empty when collection was off/failed).
+    line_hits: LineHitMap = field(default_factory=LineHitMap)
 
     @property
     def usable(self) -> bool:
@@ -128,7 +132,7 @@ class Baseline:
         return {test for test, outcome in self.outcomes.items() if outcome in FAILING}
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "command": self.command,
             "ref": self.ref,
             "exit_code": self.exit_code,
@@ -137,6 +141,9 @@ class Baseline:
             "failing": sorted(self.failing),
             "outcomes": dict(sorted(self.outcomes.items())),
         }
+        if self.line_hits.collected or self.line_hits.lines:
+            data["line_hits"] = self.line_hits.to_dict()
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Baseline":
@@ -146,6 +153,7 @@ class Baseline:
             source=str(data.get("source") or "exit-code"),
             outcomes={str(k): str(v) for k, v in (data.get("outcomes") or {}).items()},
             ref=data.get("ref"),
+            line_hits=LineHitMap.from_dict(data.get("line_hits")),
         )
 
     @classmethod
@@ -259,7 +267,16 @@ def isolate_pytest(command: str, node: str) -> str | None:
 
     ``None`` when ``command`` is not pytest or ``node`` is not a test id, so a
     runner this cannot split is left to the whole-suite comparison."""
-    if "pytest" not in command or ("::" not in node and not node.endswith(".py")):
+    return select_pytest(command, [node])
+
+
+def select_pytest(command: str, nodes: list[str]) -> str | None:
+    """The same pytest command, running only ``nodes`` (ids or ``path::`` prefixes).
+
+    ``None`` when ``command`` is not pytest or ``nodes`` is empty / not selectable.
+    """
+    cleaned = [node for node in nodes if node and ("::" in node or node.endswith(".py") or node.endswith("::"))]
+    if "pytest" not in command or not cleaned:
         return None
     parts = shlex.split(command)
     prefix: list[str] = []
@@ -281,7 +298,7 @@ def isolate_pytest(command: str, node: str) -> str | None:
         break
     if not any("pytest" in part for part in prefix):
         return None
-    return shlex.join([*prefix, node])
+    return shlex.join([*prefix, *cleaned])
 
 
 def judge(run: TestRun, baseline: Baseline | None) -> Verdict:
@@ -337,13 +354,42 @@ def base_tree(root: Path, ref: str, dest: Path) -> Path:
     return tree
 
 
-def record_baseline(command: str, root: Path, ref: str | None = None) -> Baseline:
-    """Run ``command`` on the base state, in a scratch copy so nothing in ``root`` changes."""
+def record_baseline(
+    command: str,
+    root: Path,
+    ref: str | None = None,
+    *,
+    collect_line_hits: bool = True,
+) -> Baseline:
+    """Run ``command`` on the base state, in a scratch copy so nothing in ``root`` changes.
+
+    Outcomes are recorded without a line tracer so timing-sensitive tests match
+    an uninstrumented run. When ``collect_line_hits`` is True (default), a second
+    pass builds the per-test line map for targeted apply retries; failures there
+    leave an empty map and apply falls back to the full suite.
+    """
+    hits = LineHitMap()
     with tempfile.TemporaryDirectory(prefix="conduit-baseline-") as tmp:
         if ref:
             tree = base_tree(root, ref, Path(tmp))
         else:
             tree = Path(tmp) / "tree"
             shutil.copytree(root, tree, ignore=shutil.ignore_patterns(*_SCRATCH_IGNORE))
+        # Pass 1: pass/fail outcomes only (no tracer).
         run = run_tests(command, tree)
-    return Baseline(command=command, exit_code=run.exit_code, source=run.source, outcomes=run.outcomes, ref=ref)
+        # Pass 2: optional per-test line map (outcomes ignored).
+        if collect_line_hits:
+            env = dict(os.environ)
+            try:
+                with collecting(tree, python_sources(tree), env) as hits:
+                    run_tests(command, tree, env)
+            except Exception:
+                hits = LineHitMap()
+    return Baseline(
+        command=command,
+        exit_code=run.exit_code,
+        source=run.source,
+        outcomes=run.outcomes,
+        ref=ref,
+        line_hits=hits,
+    )
