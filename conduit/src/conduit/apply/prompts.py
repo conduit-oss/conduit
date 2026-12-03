@@ -30,6 +30,9 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "- If feedback says a value has the wrong type or lacks an attribute in the new\n"
         "  release, build or read a value of the expected type inside this function from\n"
         "  its own inputs (helpers outside this function keep their current types).\n"
+        "- When a removed module-level function is replaced by a client class (candidates\n"
+        "  like Class(...) / Class(...).method from a raise-stub hint), construct one\n"
+        "  instance in the enclosing scope and reuse it for related calls in that scope.\n"
     )
     user = {
         "file": pack.file_path,
