@@ -75,6 +75,9 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     new_returns = _return_kinds(new_index)
     new_owners = _method_owners(new_index)
     new_typed = any(kind in _TYPED_KINDS for kind in _class_kinds(new_index).values())
+    # Class moved modules (same simple name + overlapping public members): do not
+    # treat unchanged members as removed; retarget real member breaks to the new path.
+    relocated = _relocated_classes(before, after, old_index, new_index)
     changes: list[ApiChange] = []
     for name in sorted(before):
         sym = before[name]
@@ -90,6 +93,10 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
             if name in new_public:
                 continue
             if name not in new_owners:
+                relocated_hit = _relocated_removal(name, sym, before, after, relocated, aliases)
+                if relocated_hit is not None:
+                    changes.extend(relocated_hit)
+                    continue
                 changes.append(
                     _alias(
                         ApiChange(
@@ -148,7 +155,8 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
             name,
             old_returns,
             new_returns,
-            other is None and name not in new_owners,
+            other is None and name not in new_owners and name not in relocated
+            and _relocated_owner(name, relocated) is None,
             new_typed,
             new_owners=new_owners,
         )
@@ -213,13 +221,16 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
         if grounded:
             stub_hints[name] = grounded
     diff = _WheelDiff(changes)
-    diff.return_classes = _return_classes(old_index)
+    # Rewrite old return-class paths through relocation so receivers bound from
+    # stub-replaced constructors attribute to the new class, not the deleted module.
+    diff.return_classes = _rewrite_return_classes(_return_classes(old_index), relocated)
     diff.methods = _method_owners(old_index)
     diff.surviving = new_public
     diff.added_signatures = added_signatures
     diff.added_params = added_params
     diff.before_params = before_params
     diff.stub_hints = stub_hints
+    diff.relocated_classes = dict(relocated)
     if cache_key is not None:
         write_json("diff", cache_key, _diff_to_cache(diff))
     return diff
@@ -260,6 +271,7 @@ def _diff_to_cache(diff: _WheelDiff) -> dict:
         "added_params": {key: list(values) for key, values in diff.added_params.items()},
         "before_params": {key: list(values) for key, values in diff.before_params.items()},
         "stub_hints": {key: list(values) for key, values in diff.stub_hints.items()},
+        "relocated_classes": dict(diff.relocated_classes),
     }
 
 
@@ -317,6 +329,9 @@ def _diff_from_cache(payload: dict) -> _WheelDiff | None:
             str(key): tuple(values) if isinstance(values, list) else ()
             for key, values in stub_hints.items()
         }
+    relocated = payload.get("relocated_classes") or {}
+    if isinstance(relocated, dict):
+        diff.relocated_classes = {str(key): str(value) for key, value in relocated.items()}
     return diff
 
 
@@ -332,6 +347,7 @@ class _WheelDiff(list):
     ``added_params`` / ``before_params`` hold parameter names for scoring.
     ``stub_hints`` maps a raise-only stub qualname to public names grounded
     in the new surface (from the raise message).
+    ``relocated_classes`` maps an old class qualname to its new-module home.
     """
 
     return_classes: dict[str, set[str]]
@@ -341,6 +357,7 @@ class _WheelDiff(list):
     added_params: dict[str, tuple[str, ...]]
     before_params: dict[str, tuple[str, ...]]
     stub_hints: dict[str, tuple[str, ...]]
+    relocated_classes: dict[str, str]
 
     def __init__(self, changes: list[ApiChange]) -> None:
         super().__init__(changes)
@@ -351,6 +368,7 @@ class _WheelDiff(list):
         self.added_params = {}
         self.before_params = {}
         self.stub_hints = {}
+        self.relocated_classes = {}
 
 
 def load_api(
@@ -1559,6 +1577,181 @@ def _alias(change: ApiChange, aliases: dict[str, tuple[str, ...]]) -> ApiChange:
         service=change.service,
         aliases=found,
     )
+
+
+def _class_quals(mods: dict[str, _Mod]) -> set[str]:
+    return {qual for mod in mods.values() for qual in mod.classes}
+
+
+def _class_member_fingerprint(qual: str, symbols: dict[str, Symbol]) -> dict[str, tuple[str, ...]]:
+    """Public member name → (params..., kwonly...) for relocation comparison."""
+    prefix = qual + "."
+    found: dict[str, tuple[str, ...]] = {}
+    for name, sym in symbols.items():
+        if not name.startswith(prefix):
+            continue
+        member = name[len(prefix) :]
+        if not member or "." in member or not _public(member):
+            continue
+        found[member] = tuple(sym.params) + tuple(f"*{item}" for item in sym.kwonly)
+    return found
+
+
+def _relocated_classes(
+    before: dict[str, Symbol],
+    after: dict[str, Symbol],
+    old_index: dict[str, _Mod],
+    new_index: dict[str, _Mod],
+) -> dict[str, str]:
+    """Old class qualname → new class qualname when the type moved modules.
+
+    A removed class relocates when a same-named class in the new wheel still
+    carries overlapping public members (names + parameters). Signature changes
+    or missing members are handled later under the new path.
+    """
+    old_classes = {qual for qual in _class_quals(old_index) if qual in before}
+    new_classes = {qual for qual in _class_quals(new_index) if qual in after}
+    by_leaf: dict[str, list[str]] = {}
+    for qual in sorted(new_classes):
+        by_leaf.setdefault(qual.rsplit(".", 1)[-1], []).append(qual)
+    relocated: dict[str, str] = {}
+    for old_qual in sorted(old_classes):
+        if old_qual in after:
+            continue
+        leaf = old_qual.rsplit(".", 1)[-1]
+        candidates = by_leaf.get(leaf, [])
+        if not candidates:
+            continue
+        old_fp = _class_member_fingerprint(old_qual, before)
+        # Marker / exception types with no public members stay ordinary removals:
+        # same-name alone is not enough (callers still name the old path).
+        if not old_fp:
+            continue
+        best = ""
+        best_score = -1
+        ambiguous = False
+        for cand in candidates:
+            new_fp = _class_member_fingerprint(cand, after)
+            score = sum(1 for member, fp in old_fp.items() if new_fp.get(member) == fp)
+            # Same-named class with no overlapping signatures is unrelated.
+            if score == 0 and not (set(old_fp) & set(new_fp)):
+                continue
+            # Overlap on member *names* still counts as relocation when a
+            # member was removed or its parameters changed.
+            if score == 0:
+                score = len(set(old_fp) & set(new_fp))
+            if score == 0:
+                continue
+            if score > best_score:
+                best_score = score
+                best = cand
+                ambiguous = False
+            elif score == best_score:
+                ambiguous = True
+        if best and not ambiguous:
+            relocated[old_qual] = best
+    return relocated
+
+
+def _relocated_owner(name: str, relocated: dict[str, str]) -> str | None:
+    """Owning class qualname when ``name`` is a member of a relocated class."""
+    if name in relocated:
+        return name
+    for old_cls in relocated:
+        if name.startswith(old_cls + "."):
+            rest = name[len(old_cls) + 1 :]
+            if rest and "." not in rest:
+                return old_cls
+    return None
+
+
+def _relocated_removal(
+    name: str,
+    sym: Symbol,
+    before: dict[str, Symbol],
+    after: dict[str, Symbol],
+    relocated: dict[str, str],
+    aliases: dict[str, tuple[str, ...]],
+) -> list[ApiChange] | None:
+    """Handle a missing symbol that belongs to a relocated class.
+
+    Returns an empty list when the symbol survives unchanged on the new class,
+    a list of retargeted changes when a member really broke, or ``None`` when
+    this name is not part of a relocation (caller should emit a normal removal).
+    """
+    owner = _relocated_owner(name, relocated)
+    if owner is None:
+        return None
+    new_cls = relocated[owner]
+    if name == owner:
+        # Optional moved note for the class itself; members carry real breaks.
+        return [
+            _alias(
+                ApiChange(
+                    kind="moved",
+                    symbol=name,
+                    old=name,
+                    new=new_cls,
+                    detail=f"{_short(name)} moved to {_short(new_cls)}",
+                    confidence="low",
+                    source="wheel",
+                ),
+                aliases,
+            )
+        ]
+    member = name[len(owner) + 1 :]
+    new_name = f"{new_cls}.{member}"
+    other = after.get(new_name)
+    if other is None:
+        return [
+            _alias(
+                ApiChange(
+                    kind="removed",
+                    symbol=new_name,
+                    old=new_name,
+                    new="",
+                    detail=f"{_short(new_name)} removed",
+                    confidence="high",
+                    source="wheel",
+                ),
+                aliases,
+            )
+        ]
+    # Same parameters → unchanged member on the moved class.
+    if (sym.params, sym.kwonly) == (other.params, other.kwonly):
+        return []
+    retargeted: list[ApiChange] = []
+    for item in _signature(sym, other):
+        retargeted.append(
+            _alias(
+                ApiChange(
+                    kind=item.kind,
+                    symbol=new_name,
+                    old=item.old,
+                    new=item.new,
+                    detail=item.detail.replace(_short(name), _short(new_name)).replace(
+                        name, new_name
+                    ),
+                    confidence=item.confidence,
+                    source=item.source,
+                    service=item.service,
+                ),
+                aliases,
+            )
+        )
+    return retargeted
+
+
+def _rewrite_return_classes(
+    returns: dict[str, set[str]], relocated: dict[str, str]
+) -> dict[str, set[str]]:
+    """Point constructor→class maps at the relocated class path when applicable."""
+    if not relocated:
+        return returns
+    rewritten: dict[str, set[str]] = {}
+    for qual, classes in returns.items():
+        rewritten[qual] = {relocated.get(klass, klass) for klass in classes}
+    return rewritten
 
 
 _CONTAINER_KINDS = frozenset({"dict", "list"})

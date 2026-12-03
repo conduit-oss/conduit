@@ -333,7 +333,12 @@ def _method_match(
     """
     if not sdk_method or not symbol or sdk_method == "webhook":
         return None
-    candidates = _with_return_classes(sdk_method, return_classes or {}, methods or {})
+    candidates = _with_return_classes(
+        sdk_method,
+        return_classes or {},
+        methods or {},
+        surviving=surviving or set(),
+    )
     for candidate in candidates:
         for name in (symbol, *change.aliases):
             if name and (candidate == name or candidate.endswith("." + name)):
@@ -346,7 +351,12 @@ def _method_match(
     ):
         # A call on a removed class whose method the old release never defined
         # statically (generated at runtime, e.g. ``get_async``) breaks with it.
-        return "pair"
+        # Stub-replaced constructors (``pkg.Index`` raise-only) are not deleted
+        # types when a same-named class still exports members elsewhere — those
+        # receivers belong to the relocated class, not the stub removal.
+        leaf = symbol.rsplit(".", 1)[-1]
+        if not _same_named_class_survives(leaf, surviving or set(), exclude=symbol):
+            return "pair"
     if not allow_surviving and _still_exported(sdk_method, surviving or set()):
         return None
     pair = _last_two(symbol)
@@ -386,14 +396,21 @@ def _with_return_classes(
     sdk_method: str,
     return_classes: dict[str, set[str]],
     methods: dict[str, str] | None = None,
+    surviving: set[str] | None = None,
 ) -> set[str]:
     """Rewrite ``Factory.method`` once the wheel says what ``Factory`` returns.
 
     ``__getitem__`` is the subscript ``client[name]``. Several rewrites fold
     ``Owner.__getitem__.__getitem__.insert`` into the class that method returns.
     A method the return class inherits is rewritten to the class that defines it.
+
+    When a return class left the surface but a same-named class remains
+    (module relocation), attribute the receiver to the surviving class — never
+    the deleted path. Stub-replaced constructors that used to return the old
+    class therefore do not match removed-member diffs under the old qualname.
     """
     owners = methods or {}
+    live = surviving or set()
     found = {sdk_method}
     for _ in range(6):
         extra: set[str] = set()
@@ -410,6 +427,7 @@ def _with_return_classes(
                 rest = ".".join(parts[index:])
                 head, _, tail = rest.partition(".")
                 for klass in classes:
+                    klass = _surviving_return_class(klass, live)
                     extra.add(f"{klass}.{rest}")
                     defined = owners.get(f"{klass}.{head}")
                     if defined:
@@ -419,6 +437,39 @@ def _with_return_classes(
             break
         found |= extra
     return found
+
+
+def _surviving_return_class(klass: str, surviving: set[str]) -> str:
+    """Map a relocated return class to its surviving same-named path.
+
+    True removals (no same-named successor) keep the old path so removed-class
+    matching still works. Ambiguous same-name hits also keep the old path.
+    """
+    if not klass or not surviving or klass in surviving:
+        return klass
+    leaf = klass.rsplit(".", 1)[-1]
+    if not leaf or not leaf[:1].isupper():
+        return klass
+    alts = sorted(
+        name
+        for name in surviving
+        if name == leaf or (name.endswith("." + leaf) and name.rsplit(".", 1)[-1] == leaf)
+    )
+    if len(alts) == 1:
+        return alts[0]
+    return klass
+
+
+def _same_named_class_survives(leaf: str, surviving: set[str], *, exclude: str = "") -> bool:
+    """True when another public class with this simple name still has members."""
+    if not leaf or not leaf[:1].isupper() or not surviving:
+        return False
+    for name in surviving:
+        if name == exclude or name.rsplit(".", 1)[-1] != leaf:
+            continue
+        if any(item.startswith(name + ".") for item in surviving):
+            return True
+    return False
 
 
 def _still_exported(sdk_method: str, surviving: set[str]) -> bool:
