@@ -1410,6 +1410,212 @@ def test_one_rewrite_per_function_and_later_sites_follow_shifted_lines(tmp_path:
     assert "return 3" in (root / "mod.py").read_text(encoding="utf-8")
 
 
+def _moved_errors_repo(tmp_path: Path) -> tuple[Path, list]:
+    """acmesdk 2.0 removed ``acmesdk.errors.Timeout`` and moved RateLimitError.
+
+    Made-up acmesdk fixture only (moved-errors case).
+    """
+    root = tmp_path / "app"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "guard.py").write_text(
+        textwrap.dedent(
+            """\
+            from acmesdk.errors import Timeout, RateLimitError
+
+            def safe(fn):
+                try:
+                    return fn()
+                except (Timeout, RateLimitError):
+                    return None
+            """
+        ),
+        encoding="utf-8",
+    )
+    payload = {
+        "dependency": "acmesdk",
+        "impacts": [
+            {
+                "dependency": "acmesdk",
+                "from_version": "1.0",
+                "to_version": "2.0",
+                "change": "errors.RateLimitError removed",
+                "confidence": "high",
+                "source": "wheel",
+                "kind": "removed",
+                "symbol": "acmesdk.errors.RateLimitError",
+                "sites": [
+                    {"path": "pkg/guard.py", "line": 1, "expr": "RateLimitError", "confidence": "high"},
+                    {"path": "pkg/guard.py", "line": 6, "expr": "RateLimitError", "confidence": "high"},
+                ],
+            },
+            {
+                "dependency": "acmesdk",
+                "from_version": "1.0",
+                "to_version": "2.0",
+                "change": "errors.Timeout removed",
+                "confidence": "high",
+                "source": "wheel",
+                "kind": "removed",
+                "symbol": "acmesdk.errors.Timeout",
+                "sites": [
+                    {"path": "pkg/guard.py", "line": 1, "expr": "Timeout", "confidence": "high"},
+                    {"path": "pkg/guard.py", "line": 6, "expr": "Timeout", "confidence": "high"},
+                ],
+            },
+        ],
+        "deprecations": [],
+        "diffed": ["acmesdk"],
+        "notes": [],
+    }
+    return root, sites_from_payload(payload)
+
+
+def test_one_per_function_does_not_cover_a_different_removed_symbol(tmp_path: Path):
+    """Grouping is per (function, symbol): Timeout must not be marked covered by RateLimitError."""
+    from conduit.apply.engine import _one_per_function
+
+    root, sites = _moved_errors_repo(tmp_path)
+    covered, _texts = _one_per_function(root, sites)
+    timeout = [site for site in sites if site.symbol.endswith("Timeout")]
+    rate = [site for site in sites if site.symbol.endswith("RateLimitError")]
+    assert timeout and rate
+    assert not any(id(site) in covered for site in timeout)
+    assert not any(id(site) in covered for site in rate)
+
+
+def test_different_removed_symbols_are_not_skipped_as_covered(tmp_path: Path):
+    """Sibling sites for a different removed symbol must not hide behind one rewrite.
+
+    Fake model rewrites only RateLimitError (partial import move). Timeout must
+    not stay imported from the removed module under a silent \"covered\" skip —
+    either it is fixed, or its site ends needs-human with a reason.
+    """
+    root, sites = _moved_errors_repo(tmp_path)
+    # Same function ``safe``, two removed symbols on the except line.
+    except_sites = [site for site in sites if site.line == 6]
+    rate_fix = json.dumps(
+        {
+            "function_source": (
+                "def safe(fn):\n"
+                "    try:\n"
+                "        return fn()\n"
+                "    except (Timeout, RateLimitError):\n"
+                "        return None\n"
+            ),
+            "new_imports": ["from acmesdk.exceptions import RateLimitError"],
+        }
+    )
+    timeout_stale = json.dumps(
+        {
+            "function_source": (
+                "def safe(fn):\n"
+                "    try:\n"
+                "        return fn()\n"
+                "    except (Timeout, RateLimitError):\n"
+                "        return None\n"
+            ),
+            "new_imports": [],
+        }
+    )
+
+    def cleared(_root: Path, site, patched: str) -> bool:
+        if site.symbol.endswith("Timeout"):
+            return "from acmesdk.errors import Timeout" not in patched
+        return "from acmesdk.exceptions import RateLimitError" in patched
+
+    client = FakeModelClient(
+        responses=[rate_fix, "moved RateLimitError", timeout_stale, timeout_stale, timeout_stale]
+    )
+    report = apply_sites(
+        except_sites,
+        ApplyConfig(root=root, settings=_settings(), write=True, client=client, site_cleared=cleared),
+    )
+    assert len(report.results) == 2
+    rate_result, timeout_result = report.results
+    assert rate_result.site.symbol.endswith("RateLimitError")
+    assert timeout_result.site.symbol.endswith("Timeout")
+    assert timeout_result.status != SiteStatus.SKIPPED, (timeout_result.status, timeout_result.why)
+    assert "covered by that rewrite" not in (timeout_result.why or "")
+
+    text = (root / "pkg" / "guard.py").read_text(encoding="utf-8")
+    if timeout_result.status == SiteStatus.NEEDS_HUMAN:
+        assert timeout_result.error
+        # RateLimitError moved; Timeout still named on the old import — not covered away.
+        assert "from acmesdk.exceptions import RateLimitError" in text
+        assert "from acmesdk.errors import Timeout" in text
+    else:
+        assert "from acmesdk.errors import Timeout" not in text
+
+
+def test_same_removed_symbol_still_one_model_call_per_function(tmp_path: Path):
+    """Two sites of the same removed symbol in one function still cost one rewrite."""
+    root = tmp_path / "app"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "guard.py").write_text(
+        textwrap.dedent(
+            """\
+            from acmesdk.errors import RateLimitError
+
+            def safe(fn):
+                try:
+                    return fn()
+                except RateLimitError:
+                    raise RateLimitError()
+            """
+        ),
+        encoding="utf-8",
+    )
+    payload = {
+        "dependency": "acmesdk",
+        "impacts": [
+            {
+                "dependency": "acmesdk",
+                "from_version": "1.0",
+                "to_version": "2.0",
+                "change": "errors.RateLimitError removed",
+                "confidence": "high",
+                "source": "wheel",
+                "kind": "removed",
+                "symbol": "acmesdk.errors.RateLimitError",
+                "sites": [
+                    {"path": "pkg/guard.py", "line": 6, "expr": "RateLimitError", "confidence": "high"},
+                    {"path": "pkg/guard.py", "line": 7, "expr": "RateLimitError", "confidence": "high"},
+                ],
+            }
+        ],
+        "deprecations": [],
+        "diffed": ["acmesdk"],
+        "notes": [],
+    }
+    sites = sites_from_payload(payload)
+    reply = json.dumps(
+        {
+            "function_source": (
+                "def safe(fn):\n"
+                "    try:\n"
+                "        return fn()\n"
+                "    except RateLimitError:\n"
+                "        raise RateLimitError()\n"
+            ),
+            "new_imports": ["from acmesdk.exceptions import RateLimitError"],
+        }
+    )
+    client = FakeModelClient(responses=[reply, "moved RateLimitError"])
+    report = apply_sites(
+        sites,
+        ApplyConfig(
+            root=root,
+            settings=_settings(),
+            write=True,
+            client=client,
+            site_cleared=lambda *_a, **_k: True,
+        ),
+    )
+    assert [r.status for r in report.results][1] == SiteStatus.SKIPPED
+    assert "covered by that rewrite" in report.results[1].why
+    assert len(client.calls) == 2  # propose + why for the single lead
+
+
 def test_missing_member_refuses_an_ambiguous_class_guess(tmp_path: Path):
     from conduit.apply.signatures import _modules, missing_member
 
