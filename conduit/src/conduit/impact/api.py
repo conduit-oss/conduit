@@ -144,13 +144,15 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
         )
     from conduit.impact.candidates import format_symbol_signature, symbol_param_names
 
-    publish = _instance_publish_paths(new_root, after)
+    publish = _instance_publish_paths(new_root, after, aliases=new_aliases)
     added_signatures: dict[str, str] = {}
     added_params: dict[str, tuple[str, ...]] = {}
     for name, sym in after.items():
         if name in before:
             continue
         display = publish.get(name, name)
+        # Prefer a public re-export over a private defining path for the same symbol.
+        display = _prefer_public_display(display, new_aliases)
         # Instance methods collapse onto one access path when re-exported.
         added_signatures.setdefault(display, format_symbol_signature(sym, display=display))
         added_params.setdefault(display, symbol_param_names(sym))
@@ -869,7 +871,51 @@ def _binding_kind(node: ast.AST) -> str:
     return ""
 
 
-def _instance_publish_paths(root: Path, symbols: dict[str, Symbol]) -> dict[str, str]:
+def _path_has_private_segment(name: str) -> bool:
+    for part in name.split("."):
+        base = part.split("(", 1)[0]
+        if base.startswith("_") and not (base.startswith("__") and base.endswith("__")):
+            return True
+    return False
+
+
+def _public_alias_name(qual: str, aliases: dict[str, tuple[str, ...]] | None) -> str:
+    """Prefer a public re-export (``pkg.Client``) over ``pkg._client.Client``."""
+    if not aliases:
+        return qual
+    names = list(aliases.get(qual, ()))
+    public = [name for name in names if not _path_has_private_segment(name)]
+    pool = public or names
+    if not pool:
+        return qual
+    pool.sort(key=lambda name: (name.count("."), len(name), name))
+    best = pool[0]
+    if _path_has_private_segment(qual) and not _path_has_private_segment(best):
+        return best
+    if not _path_has_private_segment(qual):
+        return qual
+    return best
+
+
+def _prefer_public_display(display: str, aliases: dict[str, tuple[str, ...]] | None) -> str:
+    """Rewrite ``pkg._mod.Name`` / ctor roots to a public alias when one exists."""
+    if not aliases or not _path_has_private_segment(display):
+        return display
+    if "()" in display:
+        root, _, rest = display.partition("()")
+        public_root = _public_alias_name(root, aliases)
+        if public_root != root:
+            return f"{public_root}(){rest}"
+        return display
+    return _public_alias_name(display, aliases)
+
+
+def _instance_publish_paths(
+    root: Path,
+    symbols: dict[str, Symbol],
+    *,
+    aliases: dict[str, tuple[str, ...]] | None = None,
+) -> dict[str, str]:
     """Map instance-method qualnames to ``Owner().attr.method`` access paths."""
     holders = _instance_holders(root)
     published: dict[str, str] = {}
@@ -879,7 +925,9 @@ def _instance_publish_paths(root: Path, symbols: dict[str, Symbol]) -> dict[str,
         owner, _, method = name.rpartition(".")
         if not owner or not method or method == "__init__":
             continue
-        published[name] = _format_instance_access(owner, method, holders, symbols)
+        published[name] = _format_instance_access(
+            owner, method, holders, symbols, aliases=aliases
+        )
     return published
 
 
@@ -888,6 +936,8 @@ def _format_instance_access(
     method: str,
     holders: dict[str, list[tuple[str, str]]],
     symbols: dict[str, Symbol],
+    *,
+    aliases: dict[str, tuple[str, ...]] | None = None,
 ) -> str:
     chain = _holder_chain(owner, holders)
     if not chain:
@@ -901,9 +951,9 @@ def _format_instance_access(
             if chain:
                 break
     if not chain:
-        return f"{_ctor_call(owner, symbols)}.{method}"
+        return f"{_ctor_call(owner, symbols, aliases=aliases)}.{method}"
     root, _attr = chain[0]
-    parts = [_ctor_call(root, symbols), *[attr for _holder, attr in chain], method]
+    parts = [_ctor_call(root, symbols, aliases=aliases), *[attr for _holder, attr in chain], method]
     return ".".join(parts)
 
 
@@ -916,10 +966,16 @@ def _path_prefix_len(left: str, right: str) -> int:
     return shared
 
 
-def _ctor_call(qual: str, symbols: dict[str, Symbol]) -> str:
-    sym = symbols.get(qual)
+def _ctor_call(
+    qual: str,
+    symbols: dict[str, Symbol],
+    *,
+    aliases: dict[str, tuple[str, ...]] | None = None,
+) -> str:
+    display = _public_alias_name(qual, aliases)
+    sym = symbols.get(display) or symbols.get(qual)
     args = list(sym.required) if sym is not None else []
-    return f"{qual}({', '.join(args)})"
+    return f"{display}({', '.join(args)})"
 
 
 def _holder_chain(
