@@ -103,10 +103,27 @@ def module_statement(source: str, line: int) -> tuple[str, str, int, int] | None
     Function bodies are owned by ``enclosing_function``. A class-body site
     (annotation, assignment, field default) is a valid rewrite span — the
     statement itself, or the whole class when the line is only the header.
+    Multi-line imports (``from pkg import (A, B)``) use the full statement
+    span via ``end_lineno``, not just the flagged line.
     """
     tree = ast.parse(source)
     lines = source.splitlines(keepends=True)
     return _statement_at(tree.body, line, lines)
+
+
+def is_import_span(source: str, start_line: int, end_line: int) -> bool:
+    """True when ``start_line``..``end_line`` is exactly one top-level import."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+    for node in tree.body:
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        end = getattr(node, "end_lineno", None) or node.lineno
+        if node.lineno == start_line and end == end_line:
+            return True
+    return False
 
 
 def _statement_at(
