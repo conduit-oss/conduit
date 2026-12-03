@@ -91,7 +91,10 @@ def _breaks_listed(
     dep, pinned = site.dependency or "", site.from_version or ""
     typed = {dep: pinned} if dep and pinned and installed_version(dep) not in {"", pinned} else {}
     with types_from(typed):
-        service_map, _blast = build_service_map(root)
+        # Pass the site's dependency so unclassified SDKs (no evidence pack) still
+        # produce chains — including ast.Store monkeypatch targets — matching
+        # ``conduit impact --dep``.
+        service_map, _blast = build_service_map(root, service=dep or None)
     impacts, _diffed, _notes = collect_impacts(
         root,
         service_map,
