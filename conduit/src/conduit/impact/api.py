@@ -2227,10 +2227,36 @@ def _under_gone_module(symbol: str, gone_modules: set[str]) -> bool:
         return False
     if symbol in gone_modules:
         return True
-    return any(symbol.startswith(module + ".") for module in gone_modules)
+    parts = [part for part in symbol.split(".") if part]
+    # Walk prefixes instead of scanning every gone module (large wheels).
+    for index in range(len(parts) - 1, 0, -1):
+        if ".".join(parts[:index]) in gone_modules:
+            return True
+    return False
 
 
-def _unique_relative_leaf_dest(symbol: str, new_public: set[str]) -> str:
+def _public_suffix_index(new_public: set[str]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Relative-suffix and leaf indexes over ``new_public`` for gone-module moves."""
+    by_relative: dict[str, list[str]] = {}
+    by_leaf: dict[str, list[str]] = {}
+    for name in new_public:
+        parts = [part for part in name.split(".") if part]
+        if not parts:
+            continue
+        by_leaf.setdefault(parts[-1], []).append(name)
+        for start in range(1, len(parts)):
+            by_relative.setdefault(".".join(parts[start:]), []).append(name)
+        # ``name == relative`` when the new path has no package prefix.
+        by_relative.setdefault(name, []).append(name)
+    return by_relative, by_leaf
+
+
+def _unique_relative_leaf_dest(
+    symbol: str,
+    new_public: set[str],
+    *,
+    by_relative: dict[str, list[str]] | None = None,
+) -> str:
     """New-wheel path that uniquely ends with the package-relative leaf of ``symbol``.
 
     ``acmekit.util.logger`` → relative ``util.logger`` → ``acmekit.core.util.logger``
@@ -2241,13 +2267,20 @@ def _unique_relative_leaf_dest(symbol: str, new_public: set[str]) -> str:
         return ""
     package = parts[0]
     relative = ".".join(parts[1:])
-    hits = sorted(
-        name
-        for name in new_public
-        if name != symbol
-        and name.startswith(package + ".")
-        and (name.endswith("." + relative) or name == relative)
-    )
+    if by_relative is None:
+        hits = sorted(
+            name
+            for name in new_public
+            if name != symbol
+            and name.startswith(package + ".")
+            and (name.endswith("." + relative) or name == relative)
+        )
+    else:
+        hits = sorted(
+            name
+            for name in by_relative.get(relative, ())
+            if name != symbol and name.startswith(package + ".")
+        )
     if len(hits) == 1:
         return hits[0]
     return ""
@@ -2265,6 +2298,7 @@ def _resolve_gone_module_symbols(
     """
     if not gone_modules:
         return changes
+    by_relative, by_leaf = _public_suffix_index(new_public)
     out: list[ApiChange] = []
     for change in changes:
         if change.kind != "removed" or (change.new or "").strip():
@@ -2274,7 +2308,7 @@ def _resolve_gone_module_symbols(
         if not _under_gone_module(symbol, gone_modules):
             out.append(change)
             continue
-        dest = _unique_relative_leaf_dest(symbol, new_public)
+        dest = _unique_relative_leaf_dest(symbol, new_public, by_relative=by_relative)
         if dest:
             out.append(
                 ApiChange(
@@ -2291,11 +2325,7 @@ def _resolve_gone_module_symbols(
             )
             continue
         leaf = symbol.rsplit(".", 1)[-1]
-        leaf_hits = [
-            name
-            for name in new_public
-            if name != symbol and name.rsplit(".", 1)[-1] == leaf
-        ]
+        leaf_hits = [name for name in by_leaf.get(leaf, ()) if name != symbol]
         if leaf_hits:
             out.append(change)
             continue
@@ -2454,6 +2484,7 @@ def _return_classes(mods: dict[str, _Mod]) -> dict[str, set[str]]:
             if calls:
                 pending[qual] = calls
     resolved = {key: set(value) for key, value in direct.items()}
+    class_bases = _class_base_map(mods)
     for _ in range(len(pending) + 2):
         changed = False
         for qual, called in pending.items():
@@ -2462,7 +2493,9 @@ def _return_classes(mods: dict[str, _Mod]) -> dict[str, set[str]]:
                 inherited = set(resolved.get(target, ()))
                 if not inherited:
                     owner, method = _owner_method(target)
-                    inherited = _base_return_classes(owner, method, mods, resolved)
+                    inherited = _base_return_classes(
+                        owner, method, mods, resolved, bases=class_bases
+                    )
                 if inherited - found:
                     found |= inherited
                     changed = True
@@ -2643,21 +2676,31 @@ def _called_qual(
     return ""
 
 
+def _class_base_map(mods: dict[str, _Mod]) -> dict[str, tuple[str, ...]]:
+    """Qualname -> resolved base class names, computed once per wheel index."""
+    classes = {qual for mod in mods.values() for qual in mod.classes}
+    bases: dict[str, tuple[str, ...]] = {}
+    for mod in mods.values():
+        for qual, node in mod.classes.items():
+            bases[qual] = tuple(
+                _resolve_wheel_class(mods, raw, classes=classes) or raw
+                for raw in (_base_name(mod, base) for base in node.bases)
+            )
+    return bases
+
+
 def _base_return_classes(
     owner: str,
     method: str,
     mods: dict[str, _Mod],
     resolved: dict[str, set[str]],
+    *,
+    bases: dict[str, tuple[str, ...]] | None = None,
 ) -> set[str]:
     if not owner or not method:
         return set()
-    bases: dict[str, tuple[str, ...]] = {}
-    for mod in mods.values():
-        for qual, node in mod.classes.items():
-            bases[qual] = tuple(
-                _resolve_wheel_class(mods, raw) or raw
-                for raw in (_base_name(mod, base) for base in node.bases)
-            )
+    if bases is None:
+        bases = _class_base_map(mods)
     queue = list(bases.get(owner, ()))
     seen = {owner}
     while queue:
@@ -2679,16 +2722,7 @@ def _class_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
     the defining class before ancestry is walked. Bases outside this wheel are
     ignored unless their tail is a known sequence/mapping/model name.
     """
-    bases: dict[str, tuple[str, ...]] = {}
-    for mod in mods.values():
-        for qual, node in mod.classes.items():
-            # Resolve each base through same-wheel re-exports so
-            # ``class Gens(SeqBase, Mixin)`` still sees SeqBase's UserList
-            # ancestry when SeqBase is imported via a package alias.
-            bases[qual] = tuple(
-                _resolve_wheel_class(mods, raw) or raw
-                for raw in (_base_name(mod, base) for base in node.bases)
-            )
+    bases = _class_base_map(mods)
     kinds: dict[str, str] = {}
     pending = set(bases)
     while pending:
@@ -2740,11 +2774,17 @@ def _class_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
     return kinds
 
 
-def _resolve_wheel_class(mods: dict[str, _Mod], dotted: str) -> str:
+def _resolve_wheel_class(
+    mods: dict[str, _Mod],
+    dotted: str,
+    *,
+    classes: set[str] | None = None,
+) -> str:
     """Defining class qualname in ``mods``, chasing package re-exports."""
     if not dotted:
         return ""
-    classes = {qual for mod in mods.values() for qual in mod.classes}
+    if classes is None:
+        classes = {qual for mod in mods.values() for qual in mod.classes}
     seen: set[str] = set()
     current = dotted
     while current and current not in classes and current not in seen:
