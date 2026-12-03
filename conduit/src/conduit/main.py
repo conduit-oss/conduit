@@ -559,9 +559,9 @@ def _impact_body(
 
     pins = read_installed(root)
     pinned = (from_version or "").strip() or pins.get(dep.lower()) or ""
-    # Evidence classification is a hint, not a gate. Accept any third-party
-    # PyPI dependency this repo imports; refuse stdlib, self packages, and
-    # common development-only tooling.
+    # Evidence classification is a hint, not a gate. Explicit --dep accepts
+    # any third-party PyPI name; refuse only stdlib, self packages, and
+    # common development-only tooling (including unused deps → empty impacts).
     if not impact_dep_allowed(dep, root, version=pinned or None):
         console.print(
             f"[red]{dep} is not an outside service.[/red] "

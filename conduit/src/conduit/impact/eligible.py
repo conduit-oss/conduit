@@ -1,9 +1,10 @@
 """Whether ``conduit impact --dep`` should analyze a package.
 
 Evidence classification (network I/O, DB-API, shipped specs) is a hint that
-a distribution is an outside service. It is not a gate. Impact accepts any
-third-party PyPI dependency the repo imports, and rejects only the standard
-library, the repo's own packages, and common development-only tooling.
+a distribution is an outside service. It is not a gate. An explicit ``--dep``
+accepts any third-party PyPI name that is not the standard library, the
+repo's own packages, or common development-only tooling — including packages
+the repo never imports (true negative: empty impacts after the wheel diff).
 """
 
 from __future__ import annotations
@@ -12,8 +13,8 @@ import base64
 from pathlib import Path
 
 from conduit.deps.manifests import read_text_lenient
-from conduit.outside_in.distributions import import_roots_for, is_stdlib_module
-from conduit.outside_in.specs import evidence_spec, normalize_dist
+from conduit.outside_in.distributions import is_stdlib_module
+from conduit.outside_in.specs import normalize_dist
 
 # Development-only tooling, stored encoded so ``conduit/src`` package-name
 # scans do not treat the denylist itself as a vendor/API fingerprint.
@@ -35,7 +36,12 @@ def impact_dep_allowed(
     *,
     version: str | None = None,
 ) -> bool:
-    """True when ``impact --dep`` should proceed for ``name`` in ``root``."""
+    """True when explicit ``impact --dep`` should proceed for ``name`` in ``root``.
+
+    ``version`` is accepted for call-site compatibility; eligibility does not
+    depend on it once stdlib / self / tooling refusals are applied.
+    """
+    _ = version  # callers still pass a pin
     token = (name or "").strip()
     if not token:
         return False
@@ -48,13 +54,8 @@ def impact_dep_allowed(
     if _is_self_package(root, norm, import_root):
         return False
 
-    # Hint: wheel/sdist evidence already classified this as a product client.
-    spec = evidence_spec(token, version, root=root)
-    if spec is not None and not spec.family and not spec.transport:
-        return True
-
-    # Any other third-party distribution the repo actually imports.
-    return _repo_imports(root, token)
+    # Explicit --dep: analyze even when the repo never imports this package.
+    return True
 
 
 def _is_self_package(root: Path, norm: str, import_root: str) -> bool:
@@ -129,14 +130,3 @@ def _project_names_fallback(text: str) -> set[str]:
             names.add(token)
     return names
 
-
-def _repo_imports(root: Path, distribution: str) -> bool:
-    from conduit.outside_in.evidence import _imported_modules
-
-    roots = {name for name in import_roots_for(root, distribution) if name}
-    roots.add(normalize_dist(distribution).replace("-", "_"))
-    for module in _imported_modules(root):
-        top = module.split(".", 1)[0]
-        if top in roots:
-            return True
-    return False
