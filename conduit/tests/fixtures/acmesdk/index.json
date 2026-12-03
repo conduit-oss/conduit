@@ -1,0 +1,12 @@
+{
+  "packages": {
+    "acmesdk": {
+      "from": "1.0",
+      "to": "2.0",
+      "wheels": {
+        "1.0": "wheels/acmesdk-1.0-py3-none-any.whl",
+        "2.0": "wheels/acmesdk-2.0-py3-none-any.whl"
+      }
+    }
+  }
+}

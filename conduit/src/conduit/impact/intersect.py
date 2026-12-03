@@ -263,6 +263,11 @@ def _python_match(
     if change.kind == "response_shape":
         if not chain.kind.endswith("_response"):
             return None
+        # Index / key reads (``rows[0]``, ``resp["x"]``) break when a surviving
+        # callable's return is no longer a container. The method name itself is
+        # still exported, so matching must not treat survival as a miss.
+        if not _container_response_use(chain, change):
+            return None
         how = _method_match(
             chain.sdk_method,
             change.symbol,
@@ -271,6 +276,7 @@ def _python_match(
             return_classes or {},
             surviving or set(),
             methods or {},
+            allow_surviving=True,
         )
         if how is None:
             return None
@@ -312,6 +318,8 @@ def _method_match(
     return_classes: dict[str, set[str]] | None = None,
     surviving: set[str] | None = None,
     methods: dict[str, str] | None = None,
+    *,
+    allow_surviving: bool = False,
 ) -> str | None:
     """Match a call to a diff symbol.
 
@@ -320,7 +328,8 @@ def _method_match(
     (``client.messages.create`` is ``Messages.create``). Otherwise the last
     two parts (``ChatCompletion.create``) match when that pair is unique.
     The bare last part (``create``) is never enough: too many methods share
-    it. A call whose name the new wheel still exports is not that pair.
+    it. A call whose name the new wheel still exports is not that pair,
+    unless ``allow_surviving`` (return-shape changes on a method that remains).
     """
     if not sdk_method or not symbol or sdk_method == "webhook":
         return None
@@ -338,7 +347,7 @@ def _method_match(
         # A call on a removed class whose method the old release never defined
         # statically (generated at runtime, e.g. ``get_async``) breaks with it.
         return "pair"
-    if _still_exported(sdk_method, surviving or set()):
+    if not allow_surviving and _still_exported(sdk_method, surviving or set()):
         return None
     pair = _last_two(symbol)
     if not pair:
@@ -353,6 +362,24 @@ def _method_match(
     if len(same) == 1:
         return "pair"
     return None
+
+
+def _container_response_use(chain: Chain, change: ApiChange) -> bool:
+    """True when the site indexes or keys into a former mapping / sequence return.
+
+    Attribute-only reads (``.body``) are not enough on their own for a
+    container→object shape change: the break is losing ``[0]`` / ``["k"]``.
+    """
+    fields = [field for field in chain.response_fields if field]
+    if not fields:
+        return False
+    if any(field.startswith("[") or "[" in field for field in fields):
+        return True
+    # Dict-style attribute paths still count when the old return was mapping-like
+    # and the site used mapping access recorded without brackets (rare).
+    if (change.old or "") == "dict":
+        return True
+    return False
 
 
 def _with_return_classes(
