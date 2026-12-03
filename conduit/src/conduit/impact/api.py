@@ -154,6 +154,14 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
         )
         if shape is not None:
             old_kind, new_kind = shape
+            attr_qual = name
+            if other is None:
+                attr_qual = (new_owners or {}).get(name, "") or name
+            else:
+                inherited = (new_owners or {}).get(name, "")
+                if inherited and name not in new_returns:
+                    attr_qual = inherited
+            fields = _return_type_public_attrs(new_index, attr_qual)
             changes.append(
                 _alias(
                     ApiChange(
@@ -161,7 +169,7 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
                         symbol=name,
                         old=old_kind,
                         new=new_kind,
-                        detail=_response_shape_detail(name, old_kind, new_kind),
+                        detail=_response_shape_detail(name, old_kind, new_kind, fields),
                         confidence="medium",
                         source="wheel",
                     ),
@@ -220,6 +228,25 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     diff.added_params = added_params
     diff.before_params = before_params
     diff.stub_hints = stub_hints
+    # Return kinds / fields keyed by defining path and by published candidate display.
+    candidate_return_kinds: dict[str, str] = dict(new_returns)
+    candidate_return_attrs: dict[str, tuple[str, ...]] = {}
+    for name, kind in new_returns.items():
+        fields = _return_type_public_attrs(new_index, name)
+        if fields:
+            candidate_return_attrs[name] = fields
+    for name, display in publish.items():
+        kind = new_returns.get(name, "")
+        if not kind:
+            continue
+        candidate_return_kinds.setdefault(display, kind)
+        fields = candidate_return_attrs.get(name) or _return_type_public_attrs(new_index, name)
+        if fields:
+            candidate_return_attrs.setdefault(display, fields)
+            candidate_return_attrs.setdefault(name, fields)
+    diff.old_return_kinds = dict(old_returns)
+    diff.new_return_kinds = candidate_return_kinds
+    diff.return_attrs = candidate_return_attrs
     if cache_key is not None:
         write_json("diff", cache_key, _diff_to_cache(diff))
     return diff
@@ -260,6 +287,9 @@ def _diff_to_cache(diff: _WheelDiff) -> dict:
         "added_params": {key: list(values) for key, values in diff.added_params.items()},
         "before_params": {key: list(values) for key, values in diff.before_params.items()},
         "stub_hints": {key: list(values) for key, values in diff.stub_hints.items()},
+        "old_return_kinds": dict(diff.old_return_kinds),
+        "new_return_kinds": dict(diff.new_return_kinds),
+        "return_attrs": {key: list(values) for key, values in diff.return_attrs.items()},
     }
 
 
@@ -317,6 +347,18 @@ def _diff_from_cache(payload: dict) -> _WheelDiff | None:
             str(key): tuple(values) if isinstance(values, list) else ()
             for key, values in stub_hints.items()
         }
+    old_kinds = payload.get("old_return_kinds") or {}
+    if isinstance(old_kinds, dict):
+        diff.old_return_kinds = {str(key): str(value) for key, value in old_kinds.items()}
+    new_kinds = payload.get("new_return_kinds") or {}
+    if isinstance(new_kinds, dict):
+        diff.new_return_kinds = {str(key): str(value) for key, value in new_kinds.items()}
+    return_attrs = payload.get("return_attrs") or {}
+    if isinstance(return_attrs, dict):
+        diff.return_attrs = {
+            str(key): tuple(values) if isinstance(values, list) else ()
+            for key, values in return_attrs.items()
+        }
     return diff
 
 
@@ -332,6 +374,9 @@ class _WheelDiff(list):
     ``added_params`` / ``before_params`` hold parameter names for scoring.
     ``stub_hints`` maps a raise-only stub qualname to public names grounded
     in the new surface (from the raise message).
+    ``old_return_kinds`` / ``new_return_kinds`` classify callable returns
+    (``list`` / ``dict`` / ``object`` / ``model``). ``return_attrs`` lists
+    public attribute names on typed new returns (for apply rewrite guidance).
     """
 
     return_classes: dict[str, set[str]]
@@ -341,6 +386,9 @@ class _WheelDiff(list):
     added_params: dict[str, tuple[str, ...]]
     before_params: dict[str, tuple[str, ...]]
     stub_hints: dict[str, tuple[str, ...]]
+    old_return_kinds: dict[str, str]
+    new_return_kinds: dict[str, str]
+    return_attrs: dict[str, tuple[str, ...]]
 
     def __init__(self, changes: list[ApiChange]) -> None:
         super().__init__(changes)
@@ -351,6 +399,9 @@ class _WheelDiff(list):
         self.added_params = {}
         self.before_params = {}
         self.stub_hints = {}
+        self.old_return_kinds = {}
+        self.new_return_kinds = {}
+        self.return_attrs = {}
 
 
 def load_api(
@@ -1629,12 +1680,172 @@ def _lookup_return_kind(
     return returns.get(defining, "") if defining else ""
 
 
-def _response_shape_detail(name: str, old_kind: str, new_kind: str) -> str:
+def _response_shape_detail(
+    name: str,
+    old_kind: str,
+    new_kind: str,
+    fields: tuple[str, ...] = (),
+) -> str:
     if old_kind == "list":
         prior = "a sequence"
     else:
         prior = "a dict-like object"
-    return f"{_short(name)} return changed from {prior} to a typed object"
+    detail = f"{_short(name)} return changed from {prior} to a typed object"
+    if fields:
+        detail += f" (attributes: {', '.join(fields)})"
+    return detail
+
+
+def _return_type_public_attrs(mods: dict[str, _Mod], qual: str) -> tuple[str, ...]:
+    """Public attribute names of the value ``qual`` returns.
+
+    Dynamic ``type(..., {keys})`` / ``SimpleNamespace(...)`` yields those keys.
+    A constructed or annotated class yields its public fields and properties.
+    """
+    if not qual:
+        return ()
+    for mod in mods.values():
+        node = mod.functions.get(qual)
+        if node is None or not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        found = _attrs_from_returns(mod, node, mods)
+        if found:
+            return found
+        if node.returns is not None:
+            dotted = _dotted(mod, node.returns)
+            class_attrs = _class_public_attrs(mods, dotted)
+            if class_attrs:
+                return class_attrs
+    return ()
+
+
+def _attrs_from_returns(
+    mod: _Mod,
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    mods: dict[str, _Mod],
+) -> tuple[str, ...]:
+    assigns = _local_assigns(node)
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for expr in _return_exprs(node):
+        for name in _attrs_from_expr(mod, expr, assigns, mods, depth=0):
+            if name and name not in seen and _public(name):
+                seen.add(name)
+                ordered.append(name)
+    return tuple(ordered)
+
+
+def _attrs_from_expr(
+    mod: _Mod,
+    expr: ast.AST | None,
+    assigns: dict[str, list[ast.AST]],
+    mods: dict[str, _Mod],
+    *,
+    depth: int,
+) -> list[str]:
+    if expr is None or depth > 6:
+        return []
+    if isinstance(expr, ast.Await):
+        return _attrs_from_expr(mod, expr.value, assigns, mods, depth=depth + 1)
+    if isinstance(expr, ast.Call):
+        dynamic = _dynamic_object_attr_names(expr)
+        if dynamic:
+            return dynamic
+        dotted = _dotted(mod, expr.func)
+        return list(_class_public_attrs(mods, dotted))
+    if isinstance(expr, ast.Name) and expr.id in assigns:
+        found: list[str] = []
+        for value in assigns[expr.id]:
+            found.extend(_attrs_from_expr(mod, value, assigns, mods, depth=depth + 1))
+        return found
+    dotted = _dotted(mod, expr)
+    if dotted:
+        return list(_class_public_attrs(mods, dotted))
+    return []
+
+
+def _dynamic_object_attr_names(node: ast.Call) -> list[str]:
+    """Keys from ``type(..., {..})()`` / ``SimpleNamespace(...)`` constructions."""
+    if isinstance(node.func, ast.Call) and _call_name_is(node.func.func, "type"):
+        return _type_build_attr_names(node.func)
+    if _call_name_is(node.func, "type"):
+        return _type_build_attr_names(node)
+    if _call_name_is(node.func, "SimpleNamespace"):
+        return [kw.arg for kw in node.keywords if isinstance(kw.arg, str) and _public(kw.arg)]
+    return []
+
+
+def _type_build_attr_names(node: ast.Call) -> list[str]:
+    if not _call_name_is(node.func, "type") or len(node.args) < 3:
+        return []
+    namespace = node.args[2]
+    if not isinstance(namespace, ast.Dict):
+        return []
+    return [
+        key.value
+        for key in namespace.keys
+        if isinstance(key, ast.Constant) and isinstance(key.value, str) and _public(key.value)
+    ]
+
+
+def _class_public_attrs(mods: dict[str, _Mod], dotted: str) -> tuple[str, ...]:
+    """Public fields and properties of ``dotted``, including ``self.x`` in ``__init__``."""
+    if not dotted:
+        return ()
+    node = _find_class(mods, dotted)
+    if node is None:
+        return ()
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    def add(name: str) -> None:
+        if name and name not in seen and _public(name):
+            seen.add(name)
+            ordered.append(name)
+
+    for child in node.body:
+        if isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
+            add(child.target.id)
+        elif isinstance(child, ast.Assign):
+            for target in child.targets:
+                if isinstance(target, ast.Name):
+                    add(target.id)
+        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if _is_property(child):
+                add(child.name)
+            elif child.name == "__init__":
+                for stmt in _walk_function(child):
+                    if isinstance(stmt, ast.Assign):
+                        for target in stmt.targets:
+                            if (
+                                isinstance(target, ast.Attribute)
+                                and isinstance(target.value, ast.Name)
+                                and target.value.id == "self"
+                            ):
+                                add(target.attr)
+                    elif (
+                        isinstance(stmt, ast.AnnAssign)
+                        and isinstance(stmt.target, ast.Attribute)
+                        and isinstance(stmt.target.value, ast.Name)
+                        and stmt.target.value.id == "self"
+                    ):
+                        add(stmt.target.attr)
+    return tuple(ordered)
+
+
+def _find_class(mods: dict[str, _Mod], dotted: str) -> ast.ClassDef | None:
+    for mod in mods.values():
+        node = mod.classes.get(dotted)
+        if node is not None:
+            return node
+    leaf = dotted.rsplit(".", 1)[-1]
+    matches = [
+        node
+        for mod in mods.values()
+        for qual, node in mod.classes.items()
+        if qual.rsplit(".", 1)[-1] == leaf
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 @dataclass(frozen=True)

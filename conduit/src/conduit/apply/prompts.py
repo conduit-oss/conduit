@@ -42,7 +42,25 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "- When a removed module-level function is replaced by a client class (candidates\n"
         "  like Class(...) / Class(...).method from a raise-stub hint), construct one\n"
         "  instance in the enclosing scope and reuse it for related calls in that scope.\n"
-    )
+        "- Keep the caller's argument values. Never add optional parameters with made-up\n"
+        "  defaults; only pass what the caller already passed (renaming kwargs when the\n"
+        "  release-diff says so).\n"
+        )
+    shape = pack.release_diff.get("return_shape") if isinstance(pack.release_diff, dict) else None
+    if isinstance(shape, dict) and shape.get("attributes"):
+        fields = ", ".join(str(item) for item in shape.get("attributes") or [] if item)
+        system += (
+            f"- return_shape: the value returned by the replacement has attributes {fields};\n"
+            "  rewrite every use of the result inside this function accordingly (index or\n"
+            "  read those attributes, e.g. rows.items[0] instead of rows[0]). Do not change\n"
+            "  call arguments unless the release-diff says a parameter was renamed or removed.\n"
+        )
+    elif pack.site.kind == "response_shape":
+        system += (
+            "- The call's return value changed from a container to a typed object. Use the\n"
+            "  attributes named in the release-diff / return_shape note when indexing the\n"
+            "  result. Do not change call arguments unless a parameter was renamed or removed.\n"
+        )
     if is_import_span(pack.full_source, pack.function_start_line, pack.function_end_line):
         system += (
             "- This site is an import statement: function_source must contain ONLY the\n"

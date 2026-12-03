@@ -48,6 +48,11 @@ def sites_from_payload(raw: Any) -> list[ImpactSite]:
         candidates: tuple[dict[str, Any], ...] = ()
         if isinstance(raw_cands, list):
             candidates = tuple(dict(c) for c in raw_cands if isinstance(c, dict))
+        return_shape = item.get("return_shape") if isinstance(item.get("return_shape"), dict) else {}
+        if not return_shape and candidates:
+            top_note = candidates[0].get("return_shape")
+            if isinstance(top_note, dict):
+                return_shape = dict(top_note)
         for site in item.get("sites") or []:
             if not isinstance(site, dict):
                 continue
@@ -73,6 +78,7 @@ def sites_from_payload(raw: Any) -> list[ImpactSite]:
                     new_docstring=new_docstring,
                     evidence=dict(evidence),
                     candidates=candidates,
+                    return_shape=dict(return_shape),
                     via_wrapper=bool(site.get("via_wrapper")),
                 )
             )

@@ -41,6 +41,8 @@ class ImpactSite:
     new_docstring: str = ""
     evidence: dict[str, Any] = field(default_factory=dict)
     candidates: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    #: Container→typed return guidance for removed callables (see impact).
+    return_shape: dict[str, Any] = field(default_factory=dict)
     via_wrapper: bool = False
 
     @property
