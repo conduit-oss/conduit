@@ -98,16 +98,31 @@ def enclosing_function(
 
 
 def module_statement(source: str, line: int) -> tuple[str, str, int, int] | None:
-    """A module-level statement (not a class) spanning ``line``; name is empty."""
+    """A module- or class-body statement spanning ``line``; name is empty.
+
+    Function bodies are owned by ``enclosing_function``. A class-body site
+    (annotation, assignment, field default) is a valid rewrite span — the
+    statement itself, or the whole class when the line is only the header.
+    """
     tree = ast.parse(source)
     lines = source.splitlines(keepends=True)
-    for node in tree.body:
+    return _statement_at(tree.body, line, lines)
+
+
+def _statement_at(
+    body: list[ast.stmt], line: int, lines: list[str]
+) -> tuple[str, str, int, int] | None:
+    for node in body:
         start = node.lineno
         end = getattr(node, "end_lineno", None) or start
-        if start <= line <= end:
-            if isinstance(node, ast.ClassDef):
-                return None
+        if not (start <= line <= end):
+            continue
+        if isinstance(node, ast.ClassDef):
+            inner = _statement_at(node.body, line, lines)
+            if inner is not None:
+                return inner
             return "", "".join(lines[start - 1 : end]), start, end
+        return "", "".join(lines[start - 1 : end]), start, end
     return None
 
 
