@@ -406,6 +406,14 @@ def _changes_for(
                 old_wheel = _download_wheel(package, from_version)
             if new_wheel is None and allow_network:
                 new_wheel = _download_wheel(package, to_version)
+            # Metapackage shims (re-export only) compare their Requires-Dist
+            # implementation wheel; diffing two empty shims hides real removals.
+            old_wheel = _implementation_wheel(
+                old_wheel, fixtures=fixtures, allow_network=allow_network
+            )
+            new_wheel = _implementation_wheel(
+                new_wheel, fixtures=fixtures, allow_network=allow_network
+            )
             if old_wheel is not None and new_wheel is not None:
                 wheel_diff = diff_wheels(old_wheel, new_wheel)
                 changes.extend(wheel_diff)
@@ -775,8 +783,20 @@ def _load_index(fixtures: Path | None) -> dict[str, dict]:
     return {str(key).lower(): value for key, value in packages.items() if isinstance(value, dict)}
 
 
-def _download_wheel(package: str, version: str, *, max_bytes: int = 32_000_000) -> Path | None:
-    """Fetch one wheel from PyPI. Skips files larger than ``max_bytes``."""
+def _download_wheel(
+    package: str,
+    version: str,
+    *,
+    max_bytes: int = 32_000_000,
+    follow_shim: bool = True,
+    _seen: frozenset[str] | None = None,
+) -> Path | None:
+    """Fetch one wheel from PyPI. Skips files larger than ``max_bytes``.
+
+    When the named distribution is a re-export shim, follow ``Requires-Dist``
+    to the same-version implementation wheel. The on-disk cache key is that
+    implementation filename, not the shim's.
+    """
     if not package or not version:
         return None
     import tempfile
@@ -805,30 +825,113 @@ def _download_wheel(package: str, version: str, *, max_bytes: int = 32_000_000) 
     if not url:
         return None
     dest = Path(tempfile.gettempdir()) / "conduit-wheels" / filename
-    if dest.is_file():
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    # Write to a private temp path then replace, so a concurrent reader never
-    # sees a partial wheel and a failed fetch never deletes another process's
-    # completed download.
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{package}-", suffix=".whl", dir=dest.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            with httpx.stream("GET", url, timeout=60.0, follow_redirects=True) as streamed:
-                streamed.raise_for_status()
-                total = 0
-                for chunk in streamed.iter_bytes():
-                    total += len(chunk)
-                    if total > max_bytes:
-                        return None
-                    handle.write(chunk)
-        tmp_path.replace(dest)
-    except Exception:
+    if not dest.is_file():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # Write to a private temp path then replace, so a concurrent reader never
+        # sees a partial wheel and a failed fetch never deletes another process's
+        # completed download.
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{package}-", suffix=".whl", dir=dest.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                with httpx.stream("GET", url, timeout=60.0, follow_redirects=True) as streamed:
+                    streamed.raise_for_status()
+                    total = 0
+                    for chunk in streamed.iter_bytes():
+                        total += len(chunk)
+                        if total > max_bytes:
+                            return None
+                        handle.write(chunk)
+            tmp_path.replace(dest)
+        except Exception:
+            return None
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    if not dest.is_file():
         return None
-    finally:
-        tmp_path.unlink(missing_ok=True)
-    return dest if dest.is_file() else None
+    if not follow_shim:
+        return dest
+    return _implementation_wheel(
+        dest,
+        fixtures=None,
+        allow_network=True,
+        max_bytes=max_bytes,
+        _seen=_seen,
+    )
+
+
+def _implementation_wheel(
+    wheel: Path | None,
+    *,
+    fixtures: Path | None,
+    allow_network: bool,
+    max_bytes: int = 32_000_000,
+    _seen: frozenset[str] | None = None,
+) -> Path | None:
+    """Replace a re-export shim with its ``Requires-Dist`` implementation wheel.
+
+    A shim has no public import package of its own (only star-reexports). The
+    real API lives on a pinned dependency at the same version. Non-shim wheels
+    are returned unchanged so ordinary packages never trigger an extra download.
+    """
+    if wheel is None:
+        return None
+    if not _is_shim_wheel(wheel):
+        return wheel
+    from conduit.impact.shipped_specs import closed_pins, locate_wheel, read_wheel_metadata, wheel_identity
+
+    name, version = wheel_identity(wheel)
+    marker = f"{name}=={version}" if name and version else str(wheel.resolve())
+    seen = _seen or frozenset()
+    if marker in seen:
+        return wheel
+    pins = closed_pins(read_wheel_metadata(wheel))
+    if not pins:
+        return wheel
+    # Prefer the pin that matches the shim's own version (common metapackage shape).
+    ordered = [item for item in pins if version and item[1] == version]
+    ordered.extend(item for item in pins if item not in ordered)
+    search_dirs: list[Path] = []
+    if fixtures is not None:
+        search_dirs.append(fixtures)
+    next_seen = seen | {marker}
+    for dep_name, dep_version in ordered:
+        found = locate_wheel(dep_name, dep_version, search_dirs) if search_dirs else None
+        if found is None and allow_network:
+            found = _download_wheel(
+                dep_name,
+                dep_version,
+                max_bytes=max_bytes,
+                follow_shim=True,
+                _seen=next_seen,
+            )
+        if found is None:
+            continue
+        if _is_shim_wheel(found):
+            nested = _implementation_wheel(
+                found,
+                fixtures=fixtures,
+                allow_network=allow_network,
+                max_bytes=max_bytes,
+                _seen=next_seen,
+            )
+            if nested is not None and nested != found and not _is_shim_wheel(nested):
+                return nested
+            continue
+        return found
+    return wheel
+
+
+def _is_shim_wheel(wheel: Path) -> bool:
+    """True when the wheel defines no public import package (re-export only)."""
+    if not wheel.is_file() or wheel.suffix != ".whl":
+        return False
+    from conduit.impact.api import load_api
+
+    try:
+        return not load_api(wheel)
+    except Exception:
+        return False
 
 
 def _prefer_wheel(wheels: list[dict]) -> dict | None:
