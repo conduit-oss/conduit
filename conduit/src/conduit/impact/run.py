@@ -186,7 +186,13 @@ def collect_impacts(
 
 
 def _import_chains(service_map: ServiceMap) -> list[Chain]:
-    """``from pkg import Name`` lines as sites, so a removed name flags its import."""
+    """Import lines as sites, so a removed name or submodule flags its import.
+
+    ``from pkg import Name`` (``_alias``) and ``import pkg.sub`` / ``import pkg.sub as x``
+    (``_import``) both become sites. A bare top-level ``import pkg`` is included
+    only when the entry symbol is that package; submodule removals match the
+    dotted symbol recorded for ``import pkg.sub``.
+    """
     return [
         Chain(
             service=entry.service,
@@ -194,7 +200,11 @@ def _import_chains(service_map: ServiceMap) -> list[Chain]:
             call_rel=entry.rel,
             call_lineno=entry.lineno,
             call_symbol="<module>",
-            call_expr=f"import {(entry.detail or entry.symbol).split(' = ', 1)[0]}",
+            call_expr=(
+                f"import {entry.symbol}"
+                if entry.kind.endswith("_import") and entry.symbol
+                else f"import {(entry.detail or entry.symbol).split(' = ', 1)[0]}"
+            ),
             hops=(),
             sdk_method=entry.symbol,
             kind=entry.kind,
@@ -205,7 +215,7 @@ def _import_chains(service_map: ServiceMap) -> list[Chain]:
             via_wrapper=False,
         )
         for entry in service_map.entries
-        if entry.kind.endswith("_alias")
+        if entry.kind.endswith(("_alias", "_import"))
     ]
 
 
