@@ -344,13 +344,25 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             if _absorb_blocked_import(output, report, scratch, originals, accepted, slots, lines, stashed):
                 failure = ""
                 break
+            # Collection/load ImportError for a module the rewrite did not add:
+            # keep the edits, do not model-retry or revert.
+            if _import_failure_only(output) and not _rewrite_introduced_missing(output, accepted, originals):
+                failure = ""
+                break
             # An empty blame used to stand for every accepted rewrite, so one
             # unlocated failure reverted the batch. Leave them in place and
             # separate the cause after the retries.
             blamed = _blame(output, scratch, accepted)
             others_failed = any(item.status == SiteStatus.NEEDS_HUMAN for item in report.results)
-            if not blamed and len(accepted) == 1 and not others_failed:
+            if (
+                not blamed
+                and len(accepted) == 1
+                and not others_failed
+                and not _import_failure_only(output)
+            ):
                 # The only rewrite is the only place the failure can sit.
+                # Import/collection failures are handled above: do not pin them
+                # on the lone rewrite when the suite cannot load.
                 blamed = list(accepted)
             if not blamed or _round == config.settings.max_attempts:
                 break
@@ -396,6 +408,12 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 failure = "" if ok else output
                 if failure and _absorb_blocked_import(
                     output, report, scratch, originals, accepted, slots, lines, stashed
+                ):
+                    failure = ""
+                if (
+                    failure
+                    and _import_failure_only(failure)
+                    and not _rewrite_introduced_missing(failure, accepted, originals)
                 ):
                     failure = ""
         if failure and accepted and not report.suite_blocked and not report.timed_out:
@@ -1042,9 +1060,64 @@ def _held_back_imports(
 
 def _import_failure_only(output: str) -> bool:
     """The suite failed while loading, with no assertion failure beside it."""
+    if not output or not is_imports_failure(output):
+        return False
     if "AssertionError" in output or re.search(r"^FAILED\s+", output, re.M):
         return False
     return True
+
+
+_MISSING_MODULE = re.compile(
+    r"No module named ['\"]([^'\"]+)['\"]"
+    r"|ModuleNotFoundError:\s+['\"]([^'\"]+)['\"]"
+)
+_MISSING_NAME = re.compile(r"cannot import name ['\"](\w+)['\"]")
+
+
+def _missing_import_names(output: str) -> set[str]:
+    """Module / symbol names a collection or import error reports as missing."""
+    found: set[str] = set()
+    for match in _MISSING_MODULE.finditer(output or ""):
+        raw = (match.group(1) or match.group(2) or "").strip()
+        if not raw:
+            continue
+        found.add(raw)
+        found.add(raw.split(".", 1)[0])
+    for match in _MISSING_NAME.finditer(output or ""):
+        found.add(match.group(1))
+    return found
+
+
+def _rewrite_introduced_missing(
+    output: str,
+    accepted: dict[int, dict[str, Any]],
+    originals: dict[str, str] | None = None,
+) -> bool:
+    """True when a missing import name appears in a rewrite but not the original file.
+
+    An optional test-extra ``ModuleNotFoundError`` (for example in ``conftest``)
+    that the rewrite never mentioned is False: keep the rewrite. A rewrite that
+    invented ``from missing_pkg import X`` and then fails to import it is True.
+    """
+    missing = _missing_import_names(output)
+    if not missing:
+        return False
+    before_by_path = originals or {}
+    for sink in accepted.values():
+        site = sink["site"]
+        edit = sink.get("edit")
+        new_imports = list(getattr(edit, "new_imports", ()) or ())
+        added = "\n".join(new_imports)
+        block = sink.get("block") or ""
+        haystack = f"{added}\n{block}"
+        before = before_by_path.get(site.path, "")
+        for name in missing:
+            if not re.search(rf"\b{re.escape(name)}\b", haystack):
+                continue
+            if before and re.search(rf"\b{re.escape(name)}\b", before):
+                continue
+            return True
+    return False
 
 
 def _park_unloaded(
