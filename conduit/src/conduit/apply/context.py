@@ -41,6 +41,15 @@ def build_context_pack(root: Path, site: ImpactSite) -> ContextPack:
     candidates = [dict(item) for item in site.candidates]
     if candidates:
         release_diff["candidates"] = candidates
+    shape = dict(site.return_shape or {})
+    if not shape and candidates:
+        top = candidates[0].get("return_shape")
+        if isinstance(top, dict):
+            shape = dict(top)
+    if not shape and site.kind == "response_shape":
+        shape = _response_shape_from_change(site)
+    if shape:
+        release_diff["return_shape"] = shape
     names = removed_names(source, site)
     uses = name_uses(source, names, (span[2], span[3])) if names else []
     return ContextPack(
@@ -199,6 +208,23 @@ def function_decorators(source: str, def_line: int) -> list[str]:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.lineno == def_line:
             return [ast.unparse(deco) for deco in node.decorator_list]
     return []
+
+
+def _response_shape_from_change(site: ImpactSite) -> dict:
+    """Build a return_shape note from a surviving ``response_shape`` impact."""
+    import re
+
+    fields: list[str] = []
+    match = re.search(r"\(attributes:\s*([^)]+)\)", site.change or "")
+    if match:
+        fields = [part.strip() for part in match.group(1).split(",") if part.strip()]
+    if not fields:
+        return {}
+    return {
+        "old_kind": site.old_signature or "",
+        "new_kind": site.new_signature or "",
+        "attributes": fields,
+    }
 
 
 def removed_names(source: str, site: ImpactSite) -> set[str]:
