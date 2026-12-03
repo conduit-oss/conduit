@@ -73,11 +73,12 @@ def iter_pip_manifests(root: Path, *, scope: str = "main") -> list[Path]:
     return found
 
 
-def _read_manifest_text(path: Path) -> str | None:
-    """Decode a manifest without raising on non-UTF-8 bytes.
+def read_text_lenient(path: Path) -> str | None:
+    """Decode a repo text file without raising on non-UTF-8 bytes.
 
     BOMs select utf-8-sig / utf-16 LE / utf-16 BE. Otherwise try UTF-8, then
-    latin-1 (never crashes; every byte is valid latin-1).
+    latin-1 (never crashes; every byte is valid latin-1). Returns ``None``
+    only when the path cannot be read.
     """
     try:
         data = path.read_bytes()
@@ -94,6 +95,10 @@ def _read_manifest_text(path: Path) -> str | None:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         return data.decode("latin-1")
+
+
+# Back-compat alias used by earlier #169 call sites in this module.
+_read_manifest_text = read_text_lenient
 
 
 def _parse_requirements_lines(text: str) -> dict[str, str]:
