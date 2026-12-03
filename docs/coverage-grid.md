@@ -52,7 +52,7 @@ Synthetic outside-service library `zzgrid` (socket client) × binding × reach �
 | `A:direct|B:same_function|C:renamed` | flag | pass |  |
 | `A:direct|B:same_function|C:required_param_added` | flag | xfail | missing required-arg calls are not yet flagged as breaks |
 | `A:direct|B:same_function|C:param_removed_kw` | flag | pass |  |
-| `A:direct|B:same_function|C:return_dict_to_object` | flag | xfail | return-shape / kind changes need typed response tracking |
+| `A:direct|B:same_function|C:return_dict_to_object` | flag | xfail-pass | return-shape / kind changes need typed response tracking |
 | `A:direct|B:same_function|C:kind_function_to_class` | flag | xfail | return-shape / kind changes need typed response tracking |
 | `A:direct|B:same_function|C:attr_removed_on_return` | flag | xfail | return-shape / kind changes need typed response tracking |
 | `A:direct|B:same_function|C:default_changed` | noflag | pass |  |

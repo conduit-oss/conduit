@@ -60,7 +60,7 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     }
     old_returns = _return_kinds(old_index)
     new_returns = _return_kinds(new_index)
-    new_models = any(kind == "model" for kind in _class_kinds(new_index).values())
+    new_typed = any(kind in _TYPED_KINDS for kind in _class_kinds(new_index).values())
     changes: list[ApiChange] = []
     for name in sorted(before):
         sym = before[name]
@@ -104,17 +104,19 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
                     )
                 )
             changes.extend(_alias(item, aliases) for item in _signature(sym, other))
-        if _response_shape_changed(name, old_returns, new_returns, other is None, new_models):
+        shape = _response_shape_changed(
+            name, old_returns, new_returns, other is None, new_typed
+        )
+        if shape is not None:
+            old_kind, new_kind = shape
             changes.append(
                 _alias(
                     ApiChange(
                         kind="response_shape",
                         symbol=name,
-                        old="dict",
-                        new="model",
-                        detail=(
-                            f"{_short(name)} return changed from a dict-like object to a typed object"
-                        ),
+                        old=old_kind,
+                        new=new_kind,
+                        detail=_response_shape_detail(name, old_kind, new_kind),
                         confidence="medium",
                         source="wheel",
                     ),
@@ -940,19 +942,58 @@ def _alias(change: ApiChange, aliases: dict[str, tuple[str, ...]]) -> ApiChange:
     )
 
 
+_CONTAINER_KINDS = frozenset({"dict", "list"})
+_TYPED_KINDS = frozenset({"model", "object"})
+_SEQUENCE_BASES = frozenset(
+    {
+        "list",
+        "List",
+        "tuple",
+        "Tuple",
+        "set",
+        "Set",
+        "frozenset",
+        "FrozenSet",
+        "UserList",
+        "Sequence",
+        "MutableSequence",
+        "AbstractSet",
+        "MutableSet",
+    }
+)
+_MAPPING_BASES = frozenset({"dict", "Dict", "OrderedDict", "defaultdict", "Mapping", "MutableMapping", "UserDict"})
+
+
 def _response_shape_changed(
     name: str,
     old_returns: dict[str, str],
     new_returns: dict[str, str],
     removed: bool,
-    new_models: bool,
-) -> bool:
-    """Dict subclass then a typed ``BaseModel``."""
-    if old_returns.get(name) != "dict":
-        return False
+    new_typed: bool,
+) -> tuple[str, str] | None:
+    """Container (dict / sequence) then a non-subscriptable attribute object.
+
+    ``BaseModel`` stays ``model``; any other attribute-shaped class is ``object``.
+    """
+    old_kind = old_returns.get(name, "")
+    if old_kind not in _CONTAINER_KINDS:
+        return None
     if removed:
-        return new_models
-    return new_returns.get(name) == "model"
+        if not new_typed:
+            return None
+        return old_kind, "model"
+    new_kind = new_returns.get(name, "")
+    if new_kind not in _TYPED_KINDS:
+        return None
+    return old_kind, new_kind
+
+
+def _response_shape_detail(name: str, old_kind: str, new_kind: str) -> str:
+    if old_kind == "list":
+        prior = "a sequence"
+    else:
+        prior = "a dict-like object"
+    return f"{_short(name)} return changed from {prior} to a typed object"
 
 
 @dataclass(frozen=True)
@@ -1470,8 +1511,12 @@ def _class_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
                 if not base:
                     continue
                 tail = base.split(".")[-1]
-                if tail == "dict":
+                if tail in _MAPPING_BASES:
                     kind = "dict"
+                    continue
+                if tail in _SEQUENCE_BASES:
+                    if kind not in {"dict", "model"}:
+                        kind = "list"
                     continue
                 if _is_model_base(base):
                     kind = "model"
@@ -1480,10 +1525,12 @@ def _class_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
                     waiting = True
                     continue
                 parent = kinds.get(base, "")
-                if parent == "dict" and kind != "model":
-                    kind = "dict"
-                elif parent == "model":
+                if parent == "model":
                     kind = "model"
+                elif parent == "dict" and kind != "model":
+                    kind = "dict"
+                elif parent == "list" and kind not in {"dict", "model"}:
+                    kind = "list"
             if waiting and not kind:
                 continue
             kinds[qual] = kind
@@ -1564,7 +1611,7 @@ def _dotted(mod: _Mod, node: ast.AST | None) -> str:
 
 
 def _return_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
-    """``dict`` for a mapping-style return, ``model`` for a BaseModel."""
+    """``dict`` / ``list`` for containers; ``model`` / ``object`` for attribute shapes."""
     classes = _class_kinds(mods)
     hints: dict[str, set[str]] = {}
     supers: dict[str, tuple[str, str]] = {}
@@ -1583,16 +1630,19 @@ def _return_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
         for mod in mods.values()
         for qual, node in mod.classes.items()
     }
+    known_kinds = _CONTAINER_KINDS | _TYPED_KINDS
     for _ in range(len(hints) + 2):
         changed = False
         for qual, items in hints.items():
             kind = kinds[qual]
             for item in items:
-                if item in {"dict", "model"}:
+                if item in known_kinds:
                     kind = _prefer_kind(kind, item)
                 elif item.startswith("fn:"):
                     target = item[3:]
                     inherited = kinds.get(target, "")
+                    if not inherited:
+                        inherited = _class_return_kind(target, classes)
                     if not inherited:
                         base_owner, base_method = _owner_method(target)
                         inherited = _base_method_kind(base_owner, base_method, bases, kinds)
@@ -1609,13 +1659,27 @@ def _return_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
     return {qual: kind for qual, kind in kinds.items() if kind}
 
 
+def _class_return_kind(dotted: str, classes: dict[str, str]) -> str:
+    """Kind of a constructed class, including plain attribute-shaped types."""
+    if not dotted:
+        return ""
+    if dotted in classes:
+        return classes[dotted] or "object"
+    tail = dotted.split(".")[-1]
+    for qual, kind in classes.items():
+        if qual.rsplit(".", 1)[-1] == tail:
+            return kind or "object"
+    return ""
+
+
 def _prefer_kind(current: str, new: str) -> str:
     if not new:
         return current
-    if new == "model" or current == "model":
-        return "model"
-    if new == "dict":
-        return "dict"
+    # Prefer sequence over mapping when a list-of-dicts is both. Typed
+    # attribute shapes outrank containers.
+    rank = {"dict": 1, "list": 2, "object": 3, "model": 4}
+    if rank.get(new, 0) >= rank.get(current, 0):
+        return new
     return current
 
 
@@ -1703,14 +1767,18 @@ def _expr_kinds(
     if isinstance(node, ast.Dict):
         return {"dict"}
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        found: set[str] = set()
+        found: set[str] = {"list"}
         for elt in node.elts:
             found |= _expr_kinds(mod, elt, assigns, classes)
         return found
     if isinstance(node, ast.IfExp):
         return _expr_kinds(mod, node.body, assigns, classes) | _expr_kinds(mod, node.orelse, assigns, classes)
     if isinstance(node, ast.Subscript):
-        return _expr_kinds(mod, node.value, assigns, classes)
+        # ``list[Row]`` / ``Dict[str, T]``: the container, not only the parameter.
+        outer = _expr_kinds(mod, node.value, assigns, classes)
+        if outer:
+            return outer
+        return _expr_kinds(mod, node.slice, assigns, classes)
     if isinstance(node, ast.Name):
         if node.id in assigns and node.id not in _expr_kinds.seen:
             _expr_kinds.seen.add(node.id)
@@ -1729,6 +1797,9 @@ def _expr_kinds(
         # ``klass = SomeObject; return klass.construct_from(...)``
         if isinstance(node.func, ast.Attribute):
             found |= _expr_kinds(mod, node.func.value, assigns, classes)
+        constructed = _constructed_return_kind(mod, node.func, classes)
+        if constructed:
+            found.add(constructed)
         for arg in list(node.args) + [kw.value for kw in node.keywords]:
             dotted = _dotted(mod, arg)
             if dotted:
@@ -1739,18 +1810,37 @@ def _expr_kinds(
     return set()
 
 
+def _constructed_return_kind(mod: _Mod, func: ast.AST, classes: dict[str, str]) -> str:
+    """``Rows()`` / ``Reply()`` → attribute object when the class is not a container."""
+    dotted = _dotted(mod, func)
+    if not dotted:
+        return ""
+    if dotted in classes:
+        return classes[dotted] or "object"
+    tail = dotted.split(".")[-1]
+    resolved = mod.defined.get(tail, "")
+    if resolved in classes:
+        return classes[resolved] or "object"
+    if resolved in mod.classes or (tail[:1].isupper() and tail in mod.defined):
+        return "object"
+    return ""
+
+
 def _named_kind(mod: _Mod, dotted: str, classes: dict[str, str]) -> set[str]:
     if not dotted:
         return set()
     tail = dotted.split(".")[-1]
-    if tail in {"dict", "Dict", "OrderedDict", "defaultdict"}:
+    if tail in _MAPPING_BASES:
         return {"dict"}
-    kind = classes.get(dotted, "")
-    if kind:
-        return {kind}
+    if tail in _SEQUENCE_BASES:
+        return {"list"}
+    if dotted in classes:
+        kind = classes[dotted]
+        return {kind} if kind else {"object"}
     resolved = mod.defined.get(tail) if "." not in dotted else ""
-    if resolved and classes.get(resolved):
-        return {classes[resolved]}
+    if resolved and resolved in classes:
+        kind = classes[resolved]
+        return {kind} if kind else {"object"}
     if dotted.split(".")[-1][:1].isupper() or "." in dotted:
         return {f"fn:{dotted}"}
     return set()
