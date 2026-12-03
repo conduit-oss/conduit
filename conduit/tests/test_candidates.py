@@ -168,6 +168,253 @@ def _write_pkg(root: Path, name: str, body: str) -> Path:
     return pkg
 
 
+def _write(root: Path, rel: str, body: str) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+
+
+def _acmekit_chat_migration(tmp_path: Path) -> tuple[Path, Path]:
+    """1.0 Chat.create/acreate + errors → 2.0 Client/AsyncClient + public RateLimit."""
+    old_root = tmp_path / "acmekit-old"
+    new_root = tmp_path / "acmekit-new"
+    _write(old_root, "acmekit/__init__.py", "from .chat import Chat\nfrom . import errors\n")
+    _write(
+        old_root,
+        "acmekit/chat.py",
+        "class Chat:\n"
+        "    @classmethod\n"
+        "    def create(cls, *, model, messages):\n"
+        "        return {'ok': True}\n"
+        "    @classmethod\n"
+        "    async def acreate(cls, *, model, messages):\n"
+        "        return {'ok': True}\n",
+    )
+    _write(
+        old_root,
+        "acmekit/errors.py",
+        "class RateLimit(Exception):\n"
+        "    pass\n"
+        "\n"
+        "class Unavailable(Exception):\n"
+        "    pass\n",
+    )
+    _write(
+        new_root,
+        "acmekit/__init__.py",
+        "from ._client import Client, AsyncClient\n"
+        "from ._exceptions import RateLimit, APIError\n"
+        "__all__ = ['Client', 'AsyncClient', 'RateLimit', 'APIError']\n",
+    )
+    _write(
+        new_root,
+        "acmekit/_exceptions.py",
+        "class RateLimit(Exception):\n"
+        "    pass\n"
+        "\n"
+        "class APIError(Exception):\n"
+        "    pass\n",
+    )
+    _write(new_root, "acmekit/resources/__init__.py", "")
+    _write(
+        new_root,
+        "acmekit/resources/chat/__init__.py",
+        "from .completions import Completions, AsyncCompletions, BetaCompletions\n"
+        "\n"
+        "class Chat:\n"
+        "    def __init__(self):\n"
+        "        self.completions = Completions()\n"
+        "\n"
+        "class AsyncChat:\n"
+        "    def __init__(self):\n"
+        "        self.completions = AsyncCompletions()\n"
+        "\n"
+        "class BetaChat:\n"
+        "    def __init__(self):\n"
+        "        self.completions = BetaCompletions()\n",
+    )
+    _write(
+        new_root,
+        "acmekit/resources/chat/completions.py",
+        "class Completions:\n"
+        "    def create(self, *, model, messages):\n"
+        "        return {'ok': True}\n"
+        "\n"
+        "class AsyncCompletions:\n"
+        "    async def create(self, *, model, messages):\n"
+        "        return {'ok': True}\n"
+        "\n"
+        "class BetaCompletions:\n"
+        "    def create(self, *, model, messages):\n"
+        "        return {'ok': True}\n",
+    )
+    _write(
+        new_root,
+        "acmekit/resources/embeddings.py",
+        "class Embeddings:\n"
+        "    def create(self, *, input):\n"
+        "        return {'data': []}\n",
+    )
+    _write(
+        new_root,
+        "acmekit/resources/beta.py",
+        "from .chat import BetaChat\n"
+        "\n"
+        "class Beta:\n"
+        "    def __init__(self):\n"
+        "        self.chat = BetaChat()\n",
+    )
+    _write(
+        new_root,
+        "acmekit/_client.py",
+        "from .resources.chat import Chat, AsyncChat\n"
+        "from .resources.embeddings import Embeddings\n"
+        "from .resources.beta import Beta\n"
+        "\n"
+        "class Client:\n"
+        "    def __init__(self):\n"
+        "        self.chat = Chat()\n"
+        "        self.beta = Beta()\n"
+        "        self.embeddings = Embeddings()\n"
+        "\n"
+        "class AsyncClient:\n"
+        "    def __init__(self):\n"
+        "        self.chat = AsyncChat()\n",
+    )
+    _write(new_root, "acmekit/types/__init__.py", "")
+    _write(
+        new_root,
+        "acmekit/types/chat.py",
+        "class Completion:\n"
+        "    @classmethod\n"
+        "    def construct(cls, **kwargs):\n"
+        "        return cls()\n"
+        "    def to_json(self):\n"
+        "        return '{}'\n"
+        "    def to_dict(self):\n"
+        "        return {}\n"
+        "    def model_dump(self):\n"
+        "        return {}\n"
+        "    def copy(self):\n"
+        "        return self\n"
+        "\n"
+        "class CompletionAudio:\n"
+        "    def to_json(self):\n"
+        "        return '{}'\n",
+    )
+    return old_root, new_root
+
+
+def test_acmekit_create_ranks_public_client_over_noise(tmp_path: Path):
+    """Chat.create → Client().chat.completions.create, not types helpers / beta / _client."""
+    old_root, new_root = _acmekit_chat_migration(tmp_path)
+    diff = diff_wheels(old_root, new_root)
+    removed = "acmekit.Chat.create"
+    cands = pick_candidates(
+        removed,
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get(removed),
+        call_kwargs=("model", "messages"),
+    )
+    assert cands
+    symbols = [row["symbol"] for row in cands]
+    assert symbols[0] == "acmekit.Client().chat.completions.create", symbols
+    assert all("_client" not in name and "_exceptions" not in name for name in symbols), symbols
+    assert not any(
+        name.startswith("acmekit.types.") and name.rsplit(".", 1)[-1]
+        in {"construct", "to_json", "to_dict", "model_dump", "copy"}
+        for name in symbols[:3]
+    ), symbols
+    assert "beta" not in symbols[0]
+
+
+def test_acmekit_acreate_ranks_async_client_first(tmp_path: Path):
+    old_root, new_root = _acmekit_chat_migration(tmp_path)
+    diff = diff_wheels(old_root, new_root)
+    removed = "acmekit.Chat.acreate"
+    cands = pick_candidates(
+        removed,
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get(removed),
+        call_kwargs=("model", "messages"),
+    )
+    assert cands
+    assert cands[0]["symbol"] == "acmekit.AsyncClient().chat.completions.create", [
+        row["symbol"] for row in cands
+    ]
+
+
+def test_acmekit_ratelimit_prefers_public_reexport(tmp_path: Path):
+    old_root, new_root = _acmekit_chat_migration(tmp_path)
+    diff = diff_wheels(old_root, new_root)
+    removed = "acmekit.errors.RateLimit"
+    cands = pick_candidates(
+        removed,
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get(removed),
+    )
+    assert cands
+    symbols = [row["symbol"] for row in cands]
+    assert symbols[0] == "acmekit.RateLimit", symbols
+    assert all("_exceptions" not in name for name in symbols), symbols
+
+
+def test_acmekit_foo_bar_rename_still_ranks_by_params(tmp_path: Path):
+    """Unrelated foo→bar rename keeps param-overlap ranking (not broken by new boosts)."""
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "new"
+    for root in (old_root, new_root):
+        pkg = root / "acmekit"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("from .client import Client\n", encoding="utf-8")
+    (old_root / "acmekit" / "client.py").write_text(
+        "class Client:\n"
+        "    def foo(self, id, timeout=None):\n"
+        "        return id\n",
+        encoding="utf-8",
+    )
+    (new_root / "acmekit" / "client.py").write_text(
+        "class Client:\n"
+        "    def bar(self, id, timeout=None):\n"
+        "        return id\n"
+        "    def foo_config(self):\n"
+        "        return {}\n"
+        "\n"
+        "class FooConfig:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    diff = diff_wheels(old_root, new_root)
+    removed = "acmekit.client.Client.foo"
+    cands = pick_candidates(
+        removed,
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get(removed) or ("id", "timeout"),
+        call_kwargs=("id", "timeout"),
+    )
+    assert cands
+    assert cands[0]["symbol"].endswith("Client().bar"), [row["symbol"] for row in cands]
+
+
+def test_acmekit_candidate_order_is_deterministic(tmp_path: Path):
+    old_root, new_root = _acmekit_chat_migration(tmp_path)
+    diff = diff_wheels(old_root, new_root)
+    removed = "acmekit.Chat.create"
+    kwargs = dict(
+        added_params=diff.added_params,
+        old_params=diff.before_params.get(removed),
+        call_kwargs=("model", "messages"),
+    )
+    first = [row["symbol"] for row in pick_candidates(removed, diff.added_signatures, **kwargs)]
+    second = [row["symbol"] for row in pick_candidates(removed, diff.added_signatures, **kwargs)]
+    assert first == second
+    assert first, "expected at least one candidate"
+
+
 def test_instance_method_candidate_uses_holder_path(tmp_path: Path):
     """Completion.create -> Client().completions.create, not Completions.create."""
     old_root = tmp_path / "old"
