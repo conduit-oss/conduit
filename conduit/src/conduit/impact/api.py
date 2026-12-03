@@ -192,6 +192,10 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
                 source="wheel",
             )
         )
+    # A whole submodule gone from the new wheel: public names under it are
+    # removals, unless the same relative leaf lives elsewhere (a move).
+    gone_modules = _public_modules(old_index) - _public_modules(new_index)
+    changes = _resolve_gone_module_symbols(changes, gone_modules, new_public)
     from conduit.impact.candidates import format_symbol_signature, symbol_param_names
 
     publish = _instance_publish_paths(new_root, after, aliases=new_aliases)
@@ -247,6 +251,7 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     diff.old_return_kinds = dict(old_returns)
     diff.new_return_kinds = candidate_return_kinds
     diff.return_attrs = candidate_return_attrs
+    diff.gone_modules = set(gone_modules)
     if cache_key is not None:
         write_json("diff", cache_key, _diff_to_cache(diff))
     return diff
@@ -290,6 +295,7 @@ def _diff_to_cache(diff: _WheelDiff) -> dict:
         "old_return_kinds": dict(diff.old_return_kinds),
         "new_return_kinds": dict(diff.new_return_kinds),
         "return_attrs": {key: list(values) for key, values in diff.return_attrs.items()},
+        "gone_modules": sorted(diff.gone_modules),
     }
 
 
@@ -359,6 +365,9 @@ def _diff_from_cache(payload: dict) -> _WheelDiff | None:
             str(key): tuple(values) if isinstance(values, list) else ()
             for key, values in return_attrs.items()
         }
+    gone = payload.get("gone_modules") or []
+    if isinstance(gone, list):
+        diff.gone_modules = {str(name) for name in gone}
     return diff
 
 
@@ -377,6 +386,7 @@ class _WheelDiff(list):
     ``old_return_kinds`` / ``new_return_kinds`` classify callable returns
     (``list`` / ``dict`` / ``object`` / ``model``). ``return_attrs`` lists
     public attribute names on typed new returns (for apply rewrite guidance).
+    ``gone_modules`` are public submodules present only in the older wheel.
     """
 
     return_classes: dict[str, set[str]]
@@ -389,6 +399,7 @@ class _WheelDiff(list):
     old_return_kinds: dict[str, str]
     new_return_kinds: dict[str, str]
     return_attrs: dict[str, tuple[str, ...]]
+    gone_modules: set[str]
 
     def __init__(self, changes: list[ApiChange]) -> None:
         super().__init__(changes)
@@ -402,6 +413,7 @@ class _WheelDiff(list):
         self.old_return_kinds = {}
         self.new_return_kinds = {}
         self.return_attrs = {}
+        self.gone_modules = set()
 
 
 def load_api(
@@ -2014,6 +2026,106 @@ def _public_modules(mods: dict[str, _Mod]) -> set[str]:
             continue
         found.add(name)
     return found
+
+
+def _under_gone_module(symbol: str, gone_modules: set[str]) -> bool:
+    """True when ``symbol`` is a removed submodule or a name defined under one."""
+    if not symbol or not gone_modules:
+        return False
+    if symbol in gone_modules:
+        return True
+    return any(symbol.startswith(module + ".") for module in gone_modules)
+
+
+def _unique_relative_leaf_dest(symbol: str, new_public: set[str]) -> str:
+    """New-wheel path that uniquely ends with the package-relative leaf of ``symbol``.
+
+    ``acmekit.util.logger`` → relative ``util.logger`` → ``acmekit.core.util.logger``
+    when that suffix is unique on the new surface.
+    """
+    parts = [part for part in (symbol or "").split(".") if part]
+    if len(parts) < 2:
+        return ""
+    package = parts[0]
+    relative = ".".join(parts[1:])
+    hits = sorted(
+        name
+        for name in new_public
+        if name != symbol
+        and name.startswith(package + ".")
+        and (name.endswith("." + relative) or name == relative)
+    )
+    if len(hits) == 1:
+        return hits[0]
+    return ""
+
+
+def _resolve_gone_module_symbols(
+    changes: list[ApiChange],
+    gone_modules: set[str],
+    new_public: set[str],
+) -> list[ApiChange]:
+    """Turn gone-submodule removals into moves when a relative leaf still exists.
+
+    Otherwise keep the removal and, when no same-leaf name remains anywhere on
+    the new surface, tell apply the symbol has no replacement.
+    """
+    if not gone_modules:
+        return changes
+    out: list[ApiChange] = []
+    for change in changes:
+        if change.kind != "removed" or (change.new or "").strip():
+            out.append(change)
+            continue
+        symbol = change.symbol or change.old
+        if not _under_gone_module(symbol, gone_modules):
+            out.append(change)
+            continue
+        dest = _unique_relative_leaf_dest(symbol, new_public)
+        if dest:
+            out.append(
+                ApiChange(
+                    kind=change.kind,
+                    symbol=change.symbol,
+                    old=change.old or symbol,
+                    new=dest,
+                    detail=f"{_short(symbol)} moved to {dest}",
+                    confidence=change.confidence,
+                    source=change.source,
+                    service=change.service,
+                    aliases=change.aliases,
+                )
+            )
+            continue
+        leaf = symbol.rsplit(".", 1)[-1]
+        leaf_hits = [
+            name
+            for name in new_public
+            if name != symbol and name.rsplit(".", 1)[-1] == leaf
+        ]
+        if leaf_hits:
+            out.append(change)
+            continue
+        detail = change.detail or f"{_short(symbol)} removed"
+        if "no replacement" not in detail.lower():
+            detail = (
+                f"{detail}; no replacement in the new wheel "
+                "(use the stdlib or remove the call)"
+            )
+        out.append(
+            ApiChange(
+                kind=change.kind,
+                symbol=change.symbol,
+                old=change.old,
+                new=change.new,
+                detail=detail,
+                confidence=change.confidence,
+                source=change.source,
+                service=change.service,
+                aliases=change.aliases,
+            )
+        )
+    return out
 
 
 def _exported_names(tree: ast.AST) -> tuple[str, ...]:

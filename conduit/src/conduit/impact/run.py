@@ -154,6 +154,8 @@ def collect_impacts(
                     old_return_kinds=getattr(changes, "old_return_kinds", None) or {},
                     new_return_kinds=getattr(changes, "new_return_kinds", None) or {},
                     return_attrs=getattr(changes, "return_attrs", None) or {},
+                    surviving=getattr(changes, "surviving", None),
+                    gone_modules=getattr(changes, "gone_modules", None),
                 )
             )
         if rest_changes:
@@ -441,6 +443,7 @@ def _changes_for(
                 changes.old_return_kinds = getattr(wheel_diff, "old_return_kinds", {}) or {}
                 changes.new_return_kinds = getattr(wheel_diff, "new_return_kinds", {}) or {}
                 changes.return_attrs = getattr(wheel_diff, "return_attrs", {}) or {}
+                changes.gone_modules = getattr(wheel_diff, "gone_modules", set()) or set()
                 compared = True
                 wheel_compared = True
                 spec_changes, spec_compared, spec_note = diff_shipped_specs(
@@ -544,6 +547,7 @@ class _ChangeList(list):
     old_return_kinds: dict
     new_return_kinds: dict
     return_attrs: dict
+    gone_modules: set
 
     def __init__(self) -> None:
         super().__init__()
@@ -557,6 +561,7 @@ class _ChangeList(list):
         self.old_return_kinds = {}
         self.new_return_kinds = {}
         self.return_attrs = {}
+        self.gone_modules = set()
 
 
 def _with_candidates(
@@ -569,25 +574,43 @@ def _with_candidates(
     old_return_kinds: dict[str, str] | None = None,
     new_return_kinds: dict[str, str] | None = None,
     return_attrs: dict[str, tuple[str, ...]] | None = None,
+    surviving: set[str] | None = None,
+    gone_modules: set[str] | None = None,
 ) -> list[Impact]:
     """Attach newer-wheel replacement candidates to removed (and similar) impacts."""
-    if not added_signatures:
-        return impacts
     from dataclasses import replace
 
-    from conduit.impact.candidates import needs_replacement_candidates, pick_candidates
+    from conduit.impact.candidates import (
+        needs_replacement_candidates,
+        pick_candidates,
+        pick_leaf_candidates,
+        under_removed_module,
+    )
 
     before = before_params or {}
     hints = stub_hints or {}
     old_kinds = old_return_kinds or {}
     new_kinds = new_return_kinds or {}
     attrs_map = return_attrs or {}
+    gone = gone_modules or set()
     out: list[Impact] = []
     for item in impacts:
         if not needs_replacement_candidates(kind=item.kind, new=item.new):
             out.append(item)
             continue
         removed = item.symbol or item.old or item.change
+        # Names under a wholly removed submodule: leaf equals only (or empty).
+        if under_removed_module(removed, gone):
+            cands = pick_leaf_candidates(
+                removed,
+                added_signatures or {},
+                surface=surviving,
+            )
+            out.append(replace(item, candidates=tuple(cands)))
+            continue
+        if not added_signatures:
+            out.append(item)
+            continue
         old_params = before.get(item.symbol) or before.get(item.old) or ()
         cands = pick_candidates(
             removed,
