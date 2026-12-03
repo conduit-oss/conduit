@@ -1,9 +1,9 @@
 """Sequence / mapping → attribute-object return shape breaks.
 
 Made-up ``acmesdk`` / ``acmekit`` fixtures only. Covers dynamic ``type(...)`` /
-``SimpleNamespace`` objects, ``Union``/``Optional`` sequence members, inherited
-methods via MRO, dict→model still firing, unchanged returns, and non-container
-unions.
+``SimpleNamespace`` objects, ``Union``/``Optional`` sequence members (including
+multi-base sequence classes), inherited methods via MRO, dict→model still
+firing, unchanged returns, and non-container unions.
 """
 
 from __future__ import annotations
@@ -15,7 +15,13 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from conduit.impact.api import diff_wheels
+from conduit.impact.api import (
+    _class_kinds,
+    _index_tree,
+    _method_owners,
+    _return_kinds,
+    diff_wheels,
+)
 from conduit.main import app
 
 REPO = Path(__file__).resolve().parents[1]
@@ -103,10 +109,234 @@ def test_union_return_with_inherited_method_emits_response_shape_site(tmp_path: 
     ]
     assert shaped, payload
     assert any(
-        site["path"] == "app.py" and "resp[0]" in site["expr"]
+        site["path"] == "app.py" and "r[0]" in site["expr"]
         for item in shaped
         for site in item["sites"]
     ), shaped
+
+
+def test_multi_base_union_return_kinds_are_list_then_object(tmp_path: Path):
+    """``Gens(UserList, Base)`` inside ``Union`` must stay a sequence kind."""
+    old = tmp_path / "old"
+    new = tmp_path / "new"
+    _write_pkg(
+        old,
+        {
+            "acmekit/__init__.py": """
+            from acmekit.client import Client
+            from acmekit.responses import Gens, StreamGens
+            """,
+            "acmekit/responses.py": """
+            from collections import UserList
+
+            class Base:
+                pass
+
+            class Item(Base, str):
+                pass
+
+            class Gens(UserList, Base):
+                @property
+                def items(self):
+                    return self.data
+
+            class StreamGens:
+                def __iter__(self):
+                    yield from ()
+            """,
+            "acmekit/client.py": """
+            from typing import Union
+
+            from acmekit.responses import Gens, StreamGens
+
+            class Client:
+                def generate(self, prompt, *, tags=None) -> Union[Gens, StreamGens]:
+                    return Gens()
+            """,
+        },
+    )
+    _write_pkg(
+        new,
+        {
+            "acmekit/__init__.py": """
+            from acmekit.client import Client
+            """,
+            "acmekit/base_client.py": """
+            class Generation:
+                generations: list
+
+            class BaseClient:
+                def generate(self, *, prompt) -> Generation:
+                    return Generation()
+            """,
+            "acmekit/client.py": """
+            from acmekit.base_client import BaseClient
+
+            class Client(BaseClient):
+                pass
+            """,
+        },
+    )
+    old_index = _index_tree(old)
+    new_index = _index_tree(new)
+    assert _class_kinds(old_index).get("acmekit.responses.Gens") == "list"
+    assert _return_kinds(old_index).get("acmekit.client.Client.generate") == "list"
+    assert _return_kinds(new_index).get("acmekit.client.Client.generate") == "object"
+    assert _method_owners(new_index).get("acmekit.client.Client.generate") == (
+        "acmekit.base_client.BaseClient.generate"
+    )
+    shaped = [
+        item
+        for item in diff_wheels(old, new)
+        if item.kind == "response_shape" and item.symbol.endswith("Client.generate")
+    ]
+    assert shaped, diff_wheels(old, new)
+
+
+def test_reexported_sequence_base_among_mixins_is_list(tmp_path: Path):
+    """Same-wheel sequence ancestry must follow package re-exports."""
+    old = tmp_path / "old"
+    new = tmp_path / "new"
+    _write_pkg(
+        old,
+        {
+            "acmekit/__init__.py": """
+            from acmekit.seq import SeqBase
+            from acmekit.client import Client
+            from acmekit.responses import Gens, StreamGens
+            """,
+            "acmekit/seq.py": """
+            from collections import UserList
+
+            class SeqBase(UserList):
+                pass
+            """,
+            "acmekit/responses.py": """
+            from acmekit import SeqBase
+
+            class Base:
+                pass
+
+            class Gens(SeqBase, Base):
+                @property
+                def items(self):
+                    return self.data
+
+            class StreamGens:
+                def __iter__(self):
+                    yield from ()
+            """,
+            "acmekit/client.py": """
+            from typing import Union
+
+            from acmekit.responses import Gens, StreamGens
+
+            class Client:
+                def generate(self, prompt, *, tags=None) -> Union[Gens, StreamGens]:
+                    return Gens()
+            """,
+        },
+    )
+    _write_pkg(
+        new,
+        {
+            "acmekit/__init__.py": """
+            from acmekit.base_client import BaseClient
+            from acmekit.client import Client
+            """,
+            "acmekit/base_client.py": """
+            class Generation:
+                generations: list
+
+            class BaseClient:
+                def generate(self, *, prompt) -> Generation:
+                    return Generation()
+            """,
+            "acmekit/client.py": """
+            from acmekit import BaseClient
+
+            class Client(BaseClient):
+                pass
+            """,
+        },
+    )
+    old_kinds = _class_kinds(_index_tree(old))
+    assert old_kinds.get("acmekit.responses.Gens") == "list"
+    assert _return_kinds(_index_tree(old)).get("acmekit.client.Client.generate") == "list"
+    assert _return_kinds(_index_tree(new)).get("acmekit.client.Client.generate") == "object"
+    assert any(
+        item.kind == "response_shape" and item.symbol.endswith("Client.generate")
+        for item in diff_wheels(old, new)
+    )
+
+
+def test_multi_base_without_sequence_ancestry_stays_object(tmp_path: Path):
+    old = tmp_path / "old"
+    _write_pkg(
+        old,
+        {
+            "acmekit/__init__.py": """
+            from typing import Union
+
+            class Base:
+                pass
+
+            class Other:
+                pass
+
+            class Alpha(Base, Other):
+                pass
+
+            class Beta:
+                pass
+
+            class Client:
+                def get(self) -> Union[Alpha, Beta]:
+                    return Alpha()
+            """,
+        },
+    )
+    kinds = _class_kinds(_index_tree(old))
+    assert kinds.get("acmekit.Alpha") == ""
+    assert _return_kinds(_index_tree(old)).get("acmekit.Client.get") == "object"
+
+
+def test_single_base_sequence_without_union_still_emits_response_shape(tmp_path: Path):
+    old = tmp_path / "old"
+    new = tmp_path / "new"
+    _write_pkg(
+        old,
+        {
+            "acmekit/__init__.py": """
+            from collections import UserList
+
+            class Rows(UserList):
+                pass
+
+            class Client:
+                def fetch(self) -> Rows:
+                    return Rows()
+            """,
+        },
+    )
+    _write_pkg(
+        new,
+        {
+            "acmekit/__init__.py": """
+            class Result:
+                items: list
+
+            class Client:
+                def fetch(self) -> Result:
+                    return Result()
+            """,
+        },
+    )
+    assert _return_kinds(_index_tree(old)).get("acmekit.Client.fetch") == "list"
+    assert any(
+        item.kind == "response_shape" and item.symbol.endswith("Client.fetch")
+        for item in diff_wheels(old, new)
+    )
 
 
 def test_simple_namespace_return_emits_response_shape(tmp_path: Path):
