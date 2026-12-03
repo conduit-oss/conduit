@@ -58,9 +58,12 @@ class Impact:
     new: str = ""
     #: Newer-wheel public callables that share tokens with ``symbol`` (when removed).
     candidates: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    #: When a removed callable's top candidate returns a different shape
+    #: (container → object/model): ``old_kind``, ``new_kind``, ``attributes``.
+    return_shape: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "dependency": self.dependency,
             "from_version": self.from_version,
             "to_version": self.to_version,
@@ -74,3 +77,6 @@ class Impact:
             "candidates": [dict(item) for item in self.candidates],
             "sites": [site.to_dict() for site in self.sites],
         }
+        if self.return_shape:
+            payload["return_shape"] = dict(self.return_shape)
+        return payload

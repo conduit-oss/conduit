@@ -1447,6 +1447,9 @@ def _apply_one(
             cleaned, span = drop_unused_imports(pack.full_source, patched, span, site.path, config.root)
             if cleaned != patched:
                 patched, diff = cleaned, unified_diff_for(pack.file_path, pack.full_source, cleaned)
+            stripped = _drop_fresh_literal_kwargs(pack, patched, span)
+            if stripped != patched:
+                patched, diff = stripped, unified_diff_for(pack.file_path, pack.full_source, stripped)
             last_diff = diff
             repeated = _repeated_decorator(patched, span)
             if repeated:
@@ -1520,6 +1523,7 @@ def _apply_one(
                 break
             mismatched |= _type_mismatches(exc.findings)
             feedback = _with_earlier(last_error, exc.findings, earlier)
+            feedback = _with_return_shape_hint(feedback, pack)
             earlier.extend(text for text in exc.findings if text not in earlier)
         except PatchError as exc:
             last_error = str(exc)
@@ -2780,6 +2784,135 @@ def _with_earlier(message: str, current: list[str], earlier: list[str]) -> str:
     head, sep, tail = message.partition("\nNew release signatures")
     head += "\nEarlier attempts also broke (keep these fixed):\n- " + "\n- ".join(missing)
     return head + sep + tail
+
+
+def _with_return_shape_hint(message: str, pack: ContextPack) -> str:
+    """Append attribute names when a return-shape break still lacks them in feedback."""
+    shape = {}
+    if isinstance(pack.release_diff, dict):
+        raw = pack.release_diff.get("return_shape")
+        if isinstance(raw, dict):
+            shape = raw
+    if not shape:
+        shape = dict(pack.site.return_shape or {})
+    fields = [str(item) for item in (shape.get("attributes") or []) if item]
+    if not fields:
+        return message
+    joined = ", ".join(fields)
+    if joined in message and "attributes" in message.lower():
+        return message
+    tip = (
+        f"New return value attributes: {joined}. "
+        "Index those attributes on the result (do not keep container indexing); "
+        "leave call arguments unchanged unless a parameter was renamed or removed."
+    )
+    head, sep, tail = message.partition("\nNew release signatures")
+    if tip in head:
+        return message
+    return head.rstrip() + "\n" + tip + sep + tail
+
+
+def _drop_fresh_literal_kwargs(pack: ContextPack, patched: str, span: tuple[int, int]) -> str:
+    """Remove invented optional kwargs: fresh literals the old call never passed.
+
+    Only when return-shape guidance is in play (removed→candidate or
+    ``response_shape``): other rewrite classes use deliberate bad kwargs in
+    retry tests and must keep them for feedback.
+    """
+    import ast
+
+    shape = pack.release_diff.get("return_shape") if isinstance(pack.release_diff, dict) else None
+    if not isinstance(shape, dict) or not shape:
+        return patched
+    old_kwargs = {
+        str(name)
+        for name in (pack.release_diff.get("call_kwargs") or [])
+        if name
+    }
+    old_constants = _call_constants_at_line(pack.full_source, pack.site.line)
+    try:
+        tree = ast.parse(patched)
+    except SyntaxError:
+        return patched
+    edits: list[tuple[int, int, int, int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        line = getattr(node, "lineno", 0) or 0
+        if not (span[0] <= line <= span[1]):
+            continue
+        keep: list[ast.keyword] = []
+        dropped = False
+        for keyword in node.keywords:
+            if (
+                isinstance(keyword.arg, str)
+                and keyword.arg not in old_kwargs
+                and isinstance(keyword.value, ast.Constant)
+                and keyword.value.value not in old_constants
+            ):
+                dropped = True
+                continue
+            keep.append(keyword)
+        if not dropped:
+            continue
+        start = getattr(node, "lineno", None)
+        end = getattr(node, "end_lineno", None)
+        col = getattr(node, "col_offset", None)
+        end_col = getattr(node, "end_col_offset", None)
+        if start is None or end is None or col is None or end_col is None:
+            continue
+        rebuilt = ast.Call(func=node.func, args=list(node.args), keywords=keep)
+        try:
+            text = ast.unparse(rebuilt)
+        except Exception:  # noqa: BLE001
+            continue
+        edits.append((int(start), int(end), int(col), int(end_col), text))
+    if not edits:
+        return patched
+    lines = patched.splitlines(keepends=True)
+    # Apply from the bottom so earlier offsets stay valid within a line.
+    for start, end, col, end_col, text in sorted(edits, reverse=True):
+        if start != end:
+            # Multi-line calls: replace the whole call span via unparse on one line.
+            before = "".join(lines[: start - 1])
+            after = "".join(lines[end:])
+            indent = lines[start - 1][:col] if col <= len(lines[start - 1]) else ""
+            lines = (before + indent + text + "\n" + after).splitlines(keepends=True)
+            continue
+        line = lines[start - 1]
+        lines[start - 1] = line[:col] + text + line[end_col:]
+    return "".join(lines)
+
+
+def _call_constants_at_line(source: str, line: int) -> set[object]:
+    """Literal values passed on the call spanning ``line`` (1-based)."""
+    import ast
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    best: ast.Call | None = None
+    best_span: int | None = None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        start = getattr(node, "lineno", None)
+        end = getattr(node, "end_lineno", start)
+        if start is None or end is None:
+            continue
+        if start <= line <= end:
+            span = end - start
+            if best is None or span < (best_span or 10**9):
+                best = node
+                best_span = span
+    if best is None:
+        return set()
+    found: set[object] = set()
+    for arg in list(best.args) + [kw.value for kw in best.keywords]:
+        if isinstance(arg, ast.Constant):
+            found.add(arg.value)
+    return found
 
 
 def _sdk_inventory(site: ImpactSite, pack: ContextPack) -> tuple[list[str], list[str]]:

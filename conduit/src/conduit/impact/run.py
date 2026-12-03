@@ -151,6 +151,9 @@ def collect_impacts(
                     added_params=getattr(changes, "added_params", None) or {},
                     before_params=getattr(changes, "before_params", None) or {},
                     stub_hints=getattr(changes, "stub_hints", None) or {},
+                    old_return_kinds=getattr(changes, "old_return_kinds", None) or {},
+                    new_return_kinds=getattr(changes, "new_return_kinds", None) or {},
+                    return_attrs=getattr(changes, "return_attrs", None) or {},
                 )
             )
         if rest_changes:
@@ -435,6 +438,9 @@ def _changes_for(
                 changes.added_params = getattr(wheel_diff, "added_params", {}) or {}
                 changes.before_params = getattr(wheel_diff, "before_params", {}) or {}
                 changes.stub_hints = getattr(wheel_diff, "stub_hints", {}) or {}
+                changes.old_return_kinds = getattr(wheel_diff, "old_return_kinds", {}) or {}
+                changes.new_return_kinds = getattr(wheel_diff, "new_return_kinds", {}) or {}
+                changes.return_attrs = getattr(wheel_diff, "return_attrs", {}) or {}
                 compared = True
                 wheel_compared = True
                 spec_changes, spec_compared, spec_note = diff_shipped_specs(
@@ -535,6 +541,9 @@ class _ChangeList(list):
     added_params: dict
     before_params: dict
     stub_hints: dict
+    old_return_kinds: dict
+    new_return_kinds: dict
+    return_attrs: dict
 
     def __init__(self) -> None:
         super().__init__()
@@ -545,6 +554,9 @@ class _ChangeList(list):
         self.added_params = {}
         self.before_params = {}
         self.stub_hints = {}
+        self.old_return_kinds = {}
+        self.new_return_kinds = {}
+        self.return_attrs = {}
 
 
 def _with_candidates(
@@ -554,6 +566,9 @@ def _with_candidates(
     added_params: dict[str, tuple[str, ...]] | None = None,
     before_params: dict[str, tuple[str, ...]] | None = None,
     stub_hints: dict[str, tuple[str, ...]] | None = None,
+    old_return_kinds: dict[str, str] | None = None,
+    new_return_kinds: dict[str, str] | None = None,
+    return_attrs: dict[str, tuple[str, ...]] | None = None,
 ) -> list[Impact]:
     """Attach newer-wheel replacement candidates to removed (and similar) impacts."""
     if not added_signatures:
@@ -564,6 +579,9 @@ def _with_candidates(
 
     before = before_params or {}
     hints = stub_hints or {}
+    old_kinds = old_return_kinds or {}
+    new_kinds = new_return_kinds or {}
+    attrs_map = return_attrs or {}
     out: list[Impact] = []
     for item in impacts:
         if not needs_replacement_candidates(kind=item.kind, new=item.new):
@@ -578,8 +596,70 @@ def _with_candidates(
             old_params=old_params,
             hint_names=hints.get(item.symbol) or hints.get(item.old) or (),
         )
-        out.append(replace(item, candidates=tuple(cands)))
+        note = _return_shape_for_candidate(
+            item.symbol or item.old,
+            cands,
+            old_kinds=old_kinds,
+            new_kinds=new_kinds,
+            attrs_map=attrs_map,
+        )
+        if note and cands:
+            top = dict(cands[0])
+            top["return_shape"] = dict(note)
+            cands = [top, *cands[1:]]
+        out.append(replace(item, candidates=tuple(cands), return_shape=dict(note or {})))
     return out
+
+
+_CONTAINER_RETURN = frozenset({"list", "dict"})
+_TYPED_RETURN = frozenset({"object", "model"})
+
+
+def _return_shape_for_candidate(
+    removed_symbol: str,
+    candidates: list[dict[str, object]],
+    *,
+    old_kinds: dict[str, str],
+    new_kinds: dict[str, str],
+    attrs_map: dict[str, tuple[str, ...]],
+) -> dict[str, object] | None:
+    """Container→typed note when the top replacement returns a different shape."""
+    if not removed_symbol or not candidates:
+        return None
+    old_kind = _lookup_kind(removed_symbol, old_kinds)
+    if old_kind not in _CONTAINER_RETURN:
+        return None
+    top = str(candidates[0].get("symbol") or "")
+    new_kind = _lookup_kind(top, new_kinds)
+    if new_kind not in _TYPED_RETURN or new_kind == old_kind:
+        return None
+    fields = list(attrs_map.get(top) or ())
+    if not fields:
+        # Defining-path keys may differ from the published candidate display.
+        for key, values in attrs_map.items():
+            if key.endswith("." + top.rsplit(".", 1)[-1]) or top.endswith(key):
+                fields = list(values)
+                break
+    return {
+        "old_kind": old_kind,
+        "new_kind": new_kind,
+        "attributes": fields,
+    }
+
+
+def _lookup_kind(symbol: str, kinds: dict[str, str]) -> str:
+    if not symbol:
+        return ""
+    if symbol in kinds:
+        return kinds[symbol]
+    compact = symbol.replace("()", "")
+    if compact in kinds:
+        return kinds[compact]
+    leaf = symbol.rsplit(".", 1)[-1]
+    matches = [kind for name, kind in kinds.items() if name == leaf or name.endswith("." + leaf)]
+    if len(matches) == 1:
+        return matches[0]
+    return ""
 
 
 def _is_rest(change: ApiChange) -> bool:
