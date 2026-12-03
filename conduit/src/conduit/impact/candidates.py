@@ -395,3 +395,53 @@ def needs_replacement_candidates(*, kind: str, new: str) -> bool:
     if (new or "").strip():
         return False
     return kind in {"removed", "renamed"}
+
+
+def under_removed_module(symbol: str, removed_symbols: Iterable[str]) -> bool:
+    """True when ``symbol`` is a removed submodule or a name under one."""
+    if not symbol:
+        return False
+    removed = {name for name in removed_symbols if name}
+    if symbol in removed:
+        return True
+    return any(symbol.startswith(name + ".") for name in removed)
+
+
+def pick_leaf_candidates(
+    removed_symbol: str,
+    added_signatures: dict[str, str],
+    *,
+    surface: Iterable[str] | None = None,
+    limit: int = MAX_CANDIDATES,
+) -> list[dict[str, object]]:
+    """Candidates whose leaf equals the removed leaf; empty when none match.
+
+    Used for symbols under a wholly removed submodule so token overlap with
+    the package root cannot invent a replacement path.
+    """
+    want = leaf_name(removed_symbol)
+    if not want:
+        return []
+    pool: dict[str, str] = dict(added_signatures or {})
+    for name in surface or ():
+        if name and name not in pool:
+            pool[name] = name
+    out: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for name in sorted(pool):
+        if leaf_name(name) != want or name == removed_symbol:
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        signature = pool[name][:MAX_SIGNATURE_CHARS]
+        out.append(
+            {
+                "symbol": name,
+                "signature": signature,
+                "async": _signature_is_async(signature),
+            }
+        )
+        if len(out) >= max(0, limit):
+            break
+    return out

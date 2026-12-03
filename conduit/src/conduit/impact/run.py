@@ -151,6 +151,8 @@ def collect_impacts(
                     added_params=getattr(changes, "added_params", None) or {},
                     before_params=getattr(changes, "before_params", None) or {},
                     stub_hints=getattr(changes, "stub_hints", None) or {},
+                    surviving=getattr(changes, "surviving", None),
+                    gone_modules=getattr(changes, "gone_modules", None),
                 )
             )
         if rest_changes:
@@ -435,6 +437,7 @@ def _changes_for(
                 changes.added_params = getattr(wheel_diff, "added_params", {}) or {}
                 changes.before_params = getattr(wheel_diff, "before_params", {}) or {}
                 changes.stub_hints = getattr(wheel_diff, "stub_hints", {}) or {}
+                changes.gone_modules = getattr(wheel_diff, "gone_modules", set()) or set()
                 compared = True
                 wheel_compared = True
                 spec_changes, spec_compared, spec_note = diff_shipped_specs(
@@ -535,6 +538,7 @@ class _ChangeList(list):
     added_params: dict
     before_params: dict
     stub_hints: dict
+    gone_modules: set
 
     def __init__(self) -> None:
         super().__init__()
@@ -545,6 +549,7 @@ class _ChangeList(list):
         self.added_params = {}
         self.before_params = {}
         self.stub_hints = {}
+        self.gone_modules = set()
 
 
 def _with_candidates(
@@ -554,22 +559,40 @@ def _with_candidates(
     added_params: dict[str, tuple[str, ...]] | None = None,
     before_params: dict[str, tuple[str, ...]] | None = None,
     stub_hints: dict[str, tuple[str, ...]] | None = None,
+    surviving: set[str] | None = None,
+    gone_modules: set[str] | None = None,
 ) -> list[Impact]:
     """Attach newer-wheel replacement candidates to removed (and similar) impacts."""
-    if not added_signatures:
-        return impacts
     from dataclasses import replace
 
-    from conduit.impact.candidates import needs_replacement_candidates, pick_candidates
+    from conduit.impact.candidates import (
+        needs_replacement_candidates,
+        pick_candidates,
+        pick_leaf_candidates,
+        under_removed_module,
+    )
 
     before = before_params or {}
     hints = stub_hints or {}
+    gone = gone_modules or set()
     out: list[Impact] = []
     for item in impacts:
         if not needs_replacement_candidates(kind=item.kind, new=item.new):
             out.append(item)
             continue
         removed = item.symbol or item.old or item.change
+        # Names under a wholly removed submodule: leaf equals only (or empty).
+        if under_removed_module(removed, gone):
+            cands = pick_leaf_candidates(
+                removed,
+                added_signatures or {},
+                surface=surviving,
+            )
+            out.append(replace(item, candidates=tuple(cands)))
+            continue
+        if not added_signatures:
+            out.append(item)
+            continue
         old_params = before.get(item.symbol) or before.get(item.old) or ()
         cands = pick_candidates(
             removed,
