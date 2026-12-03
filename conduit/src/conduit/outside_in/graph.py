@@ -727,6 +727,10 @@ class _Resolver:
         self._stem_index: dict[str, tuple[str, ...]] | None = None
         self._expr_memo: dict[tuple[str, str, int], Binding] = {}
         self._allow_fluent = True
+        # In-flight constructor-arg remembers. ``_remember_one_init`` resolves
+        # each arg with a fresh stack, so a cycle through that arg would
+        # otherwise re-enter forever.
+        self._init_arg_stack: set[tuple[str, str, int]] = set()
         self.cloud_roots: frozenset[str] = frozenset()
         self._infer_returns()
 
@@ -736,6 +740,7 @@ class _Resolver:
         self._bindings.clear()
         self._returns.clear()
         self._param_types.clear()
+        self._init_arg_stack.clear()
         self._stem_index = None
         if self._libraries is not None:
             self._libraries.release()
@@ -1907,11 +1912,18 @@ class _Resolver:
         unit: ModUnit,
         enclosing: str,
     ) -> None:
-        resolved = self._resolve_expr(arg, unit, enclosing, set())
-        if resolved.kind == "external_attr":
-            resolved = _as_instance(resolved)
-        if resolved.kind == "instance_external" and resolved.target:
-            library.remember_init_arg(qualname, name, resolved.target)
+        key = (qualname, name, id(arg))
+        if key in self._init_arg_stack:
+            return
+        self._init_arg_stack.add(key)
+        try:
+            resolved = self._resolve_expr(arg, unit, enclosing, set())
+            if resolved.kind == "external_attr":
+                resolved = _as_instance(resolved)
+            if resolved.kind == "instance_external" and resolved.target:
+                library.remember_init_arg(qualname, name, resolved.target)
+        finally:
+            self._init_arg_stack.discard(key)
 
 
 def _public_names(unit: ModUnit, binds: dict[str, Binding]) -> list[str]:
