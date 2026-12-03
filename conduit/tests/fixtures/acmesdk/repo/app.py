@@ -7,6 +7,6 @@ def load_row():
 
 
 def read_text(client: Client):
-    resp = client.generate(prompt="x")
-    text = resp[0].text
+    r = client.generate(prompt="x")
+    text = r[0].text
     return text

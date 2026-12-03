@@ -2138,7 +2138,10 @@ def _base_return_classes(
     bases: dict[str, tuple[str, ...]] = {}
     for mod in mods.values():
         for qual, node in mod.classes.items():
-            bases[qual] = tuple(_base_name(mod, base) for base in node.bases)
+            bases[qual] = tuple(
+                _resolve_wheel_class(mods, raw) or raw
+                for raw in (_base_name(mod, base) for base in node.bases)
+            )
     queue = list(bases.get(owner, ()))
     seen = {owner}
     while queue:
@@ -2154,10 +2157,22 @@ def _base_return_classes(
 
 
 def _class_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
+    """Container/model kinds for classes, following every same-wheel base.
+
+    Re-export paths (``from pkg import SeqBase`` → ``pkg.SeqBase``) resolve to
+    the defining class before ancestry is walked. Bases outside this wheel are
+    ignored unless their tail is a known sequence/mapping/model name.
+    """
     bases: dict[str, tuple[str, ...]] = {}
     for mod in mods.values():
         for qual, node in mod.classes.items():
-            bases[qual] = tuple(_base_name(mod, base) for base in node.bases)
+            # Resolve each base through same-wheel re-exports so
+            # ``class Gens(SeqBase, Mixin)`` still sees SeqBase's UserList
+            # ancestry when SeqBase is imported via a package alias.
+            bases[qual] = tuple(
+                _resolve_wheel_class(mods, raw) or raw
+                for raw in (_base_name(mod, base) for base in node.bases)
+            )
     kinds: dict[str, str] = {}
     pending = set(bases)
     while pending:
@@ -2198,7 +2213,53 @@ def _class_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
             for qual in pending:
                 kinds[qual] = ""
             break
+    # Annotation aliases (``from pkg import Gens`` → ``pkg.Gens``) need the
+    # same kind as the defining class for Union member checks.
+    for mod in mods.values():
+        for local, target in mod.bindings.items():
+            defining = _resolve_wheel_class(mods, target)
+            if not defining or defining not in kinds:
+                continue
+            kinds.setdefault(f"{mod.name}.{local}", kinds[defining])
     return kinds
+
+
+def _resolve_wheel_class(mods: dict[str, _Mod], dotted: str) -> str:
+    """Defining class qualname in ``mods``, chasing package re-exports."""
+    if not dotted:
+        return ""
+    classes = {qual for mod in mods.values() for qual in mod.classes}
+    seen: set[str] = set()
+    current = dotted
+    while current and current not in classes and current not in seen:
+        seen.add(current)
+        module, sep, name = current.rpartition(".")
+        if not sep or not name or module not in mods:
+            break
+        mod = mods[module]
+        if name in mod.defined:
+            current = mod.defined[name]
+            continue
+        target = mod.bindings.get(name)
+        if target:
+            current = target
+            continue
+        found = ""
+        for source in mod.stars:
+            src = mods.get(source)
+            if src is None:
+                continue
+            if name in src.defined:
+                found = src.defined[name]
+                break
+            nested = src.bindings.get(name)
+            if nested:
+                found = nested
+                break
+        if not found:
+            break
+        current = found
+    return current if current in classes else ""
 
 
 def _is_model_base(base: str) -> bool:
@@ -2218,7 +2279,10 @@ def _method_owners(mods: dict[str, _Mod]) -> dict[str, str]:
     bases: dict[str, tuple[str, ...]] = {}
     for mod in mods.values():
         for qual, node in mod.classes.items():
-            bases[qual] = tuple(_base_name(mod, base) for base in node.bases)
+            bases[qual] = tuple(
+                _resolve_wheel_class(mods, raw) or raw
+                for raw in (_base_name(mod, base) for base in node.bases)
+            )
         for qual in mod.functions:
             owner, method = _owner_method(qual)
             if owner and method:
@@ -2284,7 +2348,10 @@ def _return_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
                 supers[qual] = (owner, delegated)
     kinds: dict[str, str] = {qual: "" for qual in hints}
     bases = {
-        qual: tuple(_base_name(mod, base) for base in node.bases)
+        qual: tuple(
+            _resolve_wheel_class(mods, raw) or raw
+            for raw in (_base_name(mod, base) for base in node.bases)
+        )
         for mod in mods.values()
         for qual, node in mod.classes.items()
     }
@@ -2341,9 +2408,11 @@ def _class_return_kind(dotted: str, classes: dict[str, str]) -> str:
 def _prefer_kind(current: str, new: str) -> str:
     if not new:
         return current
-    # Prefer sequence over mapping when a list-of-dicts is both. Typed
-    # attribute shapes outrank containers.
-    rank = {"dict": 1, "list": 2, "object": 3, "model": 4}
+    # Prefer sequence over mapping when a list-of-dicts is both. Bare
+    # ``object`` must not outrank a container: Union/body hints often mix a
+    # sequence class with an attribute-shaped sibling, and response_shape
+    # needs the container kind to fire. ``model`` still outranks containers.
+    rank = {"object": 1, "dict": 2, "list": 3, "model": 4}
     if rank.get(new, 0) >= rank.get(current, 0):
         return new
     return current
