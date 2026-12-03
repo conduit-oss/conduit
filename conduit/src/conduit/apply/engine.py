@@ -1320,6 +1320,8 @@ def _apply_one(
                     "give function_source without the existing decorators or list each once"
                 )
             _reject_unknown_sdk_imports(pack, patched)
+            _reject_leftover_removed_symbol(site, patched, span)
+            _reject_missing_await(pack, patched, span)
             drops: dict[str, Any] = {}
             flows = _verify_site_cleared(config, site, patched, span, drops)
             tests_ok, test_err, record = _run_tests(config, site, patched)
@@ -2550,6 +2552,152 @@ def _sdk_inventory(site: ImpactSite, pack: ContextPack) -> tuple[list[str], list
         return allowlist, inventory
     except Exception:  # noqa: BLE001 — empty lists keep prior behaviour
         return [], []
+
+
+def _reject_leftover_removed_symbol(
+    site: ImpactSite, patched: str, span: tuple[int, int]
+) -> None:
+    """Fail when the rewritten span still names the removed attribute (Load or Store).
+
+    Monkeypatch assignment targets (``ast.Store``) are included: leaving
+    ``pkg.Removed.method = ...`` while reporting the site fixed is rejected.
+    """
+    if site.kind not in {"removed", "renamed"}:
+        return
+    want = (site.expr or "").strip()
+    if "." not in want:
+        return
+    try:
+        tree = ast.parse(patched)
+    except SyntaxError:
+        return
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute):
+            continue
+        line = getattr(node, "lineno", 0) or 0
+        if not (span[0] <= line <= span[1]):
+            continue
+        try:
+            text = ast.unparse(node)
+        except Exception:  # noqa: BLE001 — unparse edge cases skip this node
+            continue
+        if text == want:
+            raise PatchError(
+                f"rewrite still uses removed name {want} on the patched line; "
+                "replace the assignment or alias target (instance-path candidates "
+                "need a module-level instance to patch through), or the site needs a human"
+            )
+
+
+def _reject_missing_await(
+    pack: ContextPack, patched: str, span: tuple[int, int]
+) -> None:
+    """Fail when an async candidate is called without await inside ``async def``.
+
+    Sync callers are not required to insert ``await``. Calls wrapped in
+    ``asyncio.run`` / ``create_task`` / ``ensure_future`` count as handled.
+    """
+    async_symbols = {
+        str(item.get("symbol") or "").strip()
+        for item in pack.candidates
+        if item.get("async") or _signature_is_async(str(item.get("signature") or ""))
+    }
+    async_symbols = {name for name in async_symbols if name}
+    if not async_symbols:
+        return
+    try:
+        tree = ast.parse(patched)
+    except SyntaxError:
+        return
+    if _async_enclosing(tree, span) is None:
+        return
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        line = getattr(node, "lineno", 0) or 0
+        if not (span[0] <= line <= span[1]):
+            continue
+        try:
+            callee = ast.unparse(node.func)
+        except Exception:  # noqa: BLE001
+            continue
+        if not _matches_async_candidate(callee, async_symbols):
+            continue
+        if _call_is_awaited(node, parents):
+            continue
+        raise PatchError(
+            f"missing await: {callee} is a coroutine function candidate; "
+            "call it with await inside this async def"
+        )
+
+
+def _signature_is_async(signature: str) -> bool:
+    return signature.lstrip().startswith("async ")
+
+
+def _norm_candidate_path(text: str) -> str:
+    """Drop constructor argument lists so ``Pulse()`` and ``Pulse(x)`` match."""
+    return re.sub(r"\([^)]*\)", "()", text)
+
+
+def _matches_async_candidate(callee: str, async_symbols: set[str]) -> bool:
+    norm = _norm_candidate_path(callee)
+    for name in async_symbols:
+        if norm == _norm_candidate_path(name) or callee == name:
+            return True
+        leaf = name.rsplit(".", 1)[-1]
+        if (callee == leaf or callee.endswith("." + leaf)) and leaf:
+            # Same method leaf and at least one shared non-leaf path token.
+            tokens = {part for part in re.split(r"[.()]+\s*", name) if part and part != leaf}
+            if any(token in callee for token in tokens):
+                return True
+    return False
+
+
+def _async_enclosing(tree: ast.AST, span: tuple[int, int]) -> ast.AsyncFunctionDef | None:
+    found: ast.AsyncFunctionDef | None = None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.AsyncFunctionDef):
+            continue
+        start = node.lineno
+        end = node.end_lineno or start
+        if start <= span[0] and span[1] <= end:
+            if found is None or node.lineno >= found.lineno:
+                found = node
+    return found
+
+
+def _call_is_awaited(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
+    cur: ast.AST | None = call
+    while cur is not None:
+        parent = parents.get(cur)
+        if parent is None:
+            return False
+        if isinstance(parent, ast.Await):
+            return True
+        if isinstance(parent, ast.Call) and _asyncio_helper(parent) and cur in list(parent.args):
+            return True
+        if isinstance(parent, (ast.Expr, ast.Return, ast.Assign, ast.AnnAssign, ast.FormattedValue)):
+            cur = parent
+            continue
+        if isinstance(parent, ast.keyword) and parent.value is cur:
+            cur = parent
+            continue
+        if isinstance(parent, (ast.Starred, ast.Tuple, ast.List)):
+            cur = parent
+            continue
+        return False
+    return False
+
+
+def _asyncio_helper(call: ast.Call) -> bool:
+    try:
+        name = ast.unparse(call.func)
+    except Exception:  # noqa: BLE001
+        return False
+    leaf = name.rsplit(".", 1)[-1]
+    return leaf in {"run", "create_task", "ensure_future", "wait_for"}
 
 
 def _reject_unknown_sdk_imports(pack: ContextPack, patched: str) -> None:

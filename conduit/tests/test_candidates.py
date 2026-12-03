@@ -427,3 +427,663 @@ def test_apply_follows_instance_candidate_path(tmp_path: Path, monkeypatch):
             sys.modules.pop(name, None)
         if str(root) in sys.path:
             sys.path.remove(str(root))
+
+
+def _wheel_pair(tmp_path: Path, name: str, old_body: str, new_body: str) -> tuple[Path, Path, Path]:
+    """Build old/new unpacked trees and a fixtures dir with wheels + index.json."""
+    import json
+    import zipfile
+
+    old_root = tmp_path / f"{name}-old"
+    new_root = tmp_path / f"{name}-new"
+    _write_pkg(old_root, name, old_body)
+    _write_pkg(new_root, name, new_body)
+    fixtures = tmp_path / f"{name}-fixtures"
+    wheels = fixtures / "wheels"
+    wheels.mkdir(parents=True)
+
+    def _whl(src: Path, ver: str) -> str:
+        rel = f"wheels/{name}-{ver}-py3-none-any.whl"
+        path = fixtures / rel
+        with zipfile.ZipFile(path, "w") as zf:
+            for file in src.rglob("*.py"):
+                zf.write(file, str(file.relative_to(src)))
+            zf.writestr(
+                f"{name}-{ver}.dist-info/METADATA",
+                f"Metadata-Version: 2.1\nName: {name}\nVersion: {ver}\n",
+            )
+            zf.writestr(
+                f"{name}-{ver}.dist-info/WHEEL",
+                "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            )
+            zf.writestr(f"{name}-{ver}.dist-info/top_level.txt", f"{name}\n")
+        return rel
+
+    (fixtures / "index.json").write_text(
+        json.dumps(
+            {
+                "packages": {
+                    name: {
+                        "from": "1.0.0",
+                        "to": "2.0.0",
+                        "wheels": {
+                            "1.0.0": _whl(old_root, "1.0.0"),
+                            "2.0.0": _whl(new_root, "2.0.0"),
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return old_root, new_root, fixtures
+
+
+def test_async_instance_candidate_marks_coroutine(tmp_path: Path):
+    """acmekit.emit -> Pulse().aemit carries async in the signature and JSON flag."""
+    old_root, new_root, _fixtures = _wheel_pair(
+        tmp_path,
+        "acmekit",
+        "def emit(event, *, value):\n    return (event, value)\n",
+        (
+            "class Pulse:\n"
+            "    def emit(self, event, *, value):\n"
+            "        return (event, value)\n"
+            "    async def aemit(self, event, *, value):\n"
+            "        return (event, value)\n"
+        ),
+    )
+    diff = diff_wheels(old_root, new_root)
+    assert any(name.endswith("Pulse().aemit") for name in diff.added_signatures), list(
+        diff.added_signatures
+    )
+    aemit_sig = next(sig for name, sig in diff.added_signatures.items() if name.endswith("aemit"))
+    assert aemit_sig.lstrip().startswith("async "), aemit_sig
+    emit_sig = next(sig for name, sig in diff.added_signatures.items() if name.endswith("Pulse().emit"))
+    assert not emit_sig.lstrip().startswith("async "), emit_sig
+    cands = pick_candidates(
+        "acmekit.emit",
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get("acmekit.emit"),
+        call_kwargs=("value",),
+    )
+    assert cands
+    async_rows = [row for row in cands if str(row["symbol"]).endswith("aemit")]
+    assert async_rows, cands
+    assert async_rows[0]["async"] is True
+    assert str(async_rows[0]["signature"]).lstrip().startswith("async ")
+    sync_rows = [row for row in cands if str(row["symbol"]).endswith("Pulse().emit")]
+    if sync_rows:
+        assert sync_rows[0]["async"] is False
+
+
+def test_apply_awaits_async_candidate_and_retries_without(tmp_path: Path):
+    """Missing await on aemit is retried; a correct await rewrite is accepted."""
+    import json
+    import textwrap
+
+    from conduit.apply.client import FakeModelClient
+    from conduit.apply.config import TokenFactorySettings
+    from conduit.apply.engine import ApplyConfig, apply_sites
+    from conduit.apply.impact_input import sites_from_payload
+    from conduit.apply.models import SiteStatus
+
+    old_root, new_root, _fixtures = _wheel_pair(
+        tmp_path,
+        "acmekit",
+        "def emit(event, *, value):\n    return (event, value)\n",
+        (
+            "class Pulse:\n"
+            "    def emit(self, event, *, value):\n"
+            "        return (event, value)\n"
+            "    async def aemit(self, event, *, value):\n"
+            "        return (event, value)\n"
+        ),
+    )
+    diff = diff_wheels(old_root, new_root)
+    cands = pick_candidates(
+        "acmekit.emit",
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get("acmekit.emit"),
+        call_kwargs=("value",),
+    )
+    assert any(row.get("async") for row in cands), cands
+
+    root = tmp_path / "app"
+    root.mkdir()
+    _write_pkg(
+        root,
+        "acmekit",
+        (new_root / "acmekit" / "__init__.py").read_text(encoding="utf-8"),
+    )
+    (root / "mod.py").write_text(
+        textwrap.dedent(
+            """\
+            import acmekit
+
+            async def hit(name, value):
+                return acmekit.emit(name, value=value)
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    missing = json.dumps(
+        {
+            "function_source": (
+                "async def hit(name, value):\n"
+                "    return acmekit.Pulse().aemit(name, value=value)\n"
+            ),
+            "new_imports": [],
+        }
+    )
+    fixed = json.dumps(
+        {
+            "function_source": (
+                "async def hit(name, value):\n"
+                "    return await acmekit.Pulse().aemit(name, value=value)\n"
+            ),
+            "new_imports": [],
+        }
+    )
+    payload = {
+        "dependency": "acmekit",
+        "impacts": [
+            {
+                "dependency": "acmekit",
+                "from_version": "1.0.0",
+                "to_version": "2.0.0",
+                "change": "acmekit.emit removed",
+                "confidence": "high",
+                "source": "wheel",
+                "kind": "removed",
+                "symbol": "acmekit.emit",
+                "old": "acmekit.emit",
+                "new": "",
+                "candidates": cands,
+                "sites": [
+                    {
+                        "path": "mod.py",
+                        "line": 4,
+                        "expr": "acmekit.emit",
+                        "confidence": "high",
+                        "via_wrapper": False,
+                    }
+                ],
+            }
+        ],
+        "deprecations": [],
+        "diffed": ["acmekit"],
+        "notes": [],
+    }
+    client = FakeModelClient(responses=[missing, fixed, "await aemit"])
+    report = apply_sites(
+        sites_from_payload(payload),
+        ApplyConfig(
+            root=root,
+            settings=TokenFactorySettings.from_env(
+                api_key="test-key-not-for-logging", max_attempts=3
+            ),
+            write=True,
+            client=client,
+            site_cleared=lambda *_a, **_k: True,
+        ),
+    )
+    assert report.results[0].status in {
+        SiteStatus.FIXED_UNVERIFIED,
+        SiteStatus.FIXED_VERIFIED,
+        SiteStatus.FIXED_NEEDS_REVIEW,
+    }, (report.results[0].status, report.results[0].error)
+    assert report.results[0].attempts >= 2
+    text = (root / "mod.py").read_text(encoding="utf-8")
+    assert "await acmekit.Pulse().aemit" in text
+    # First propose lacked await; feedback named it.
+    assert any("missing await" in str(call) for call in client.calls)
+
+
+def test_apply_sync_caller_skips_await_requirement(tmp_path: Path):
+    """A sync def calling an async candidate is not required to insert await."""
+    import json
+    import textwrap
+
+    from conduit.apply.client import FakeModelClient
+    from conduit.apply.config import TokenFactorySettings
+    from conduit.apply.engine import ApplyConfig, apply_sites
+    from conduit.apply.impact_input import sites_from_payload
+    from conduit.apply.models import SiteStatus
+
+    old_root, new_root, _fixtures = _wheel_pair(
+        tmp_path,
+        "acmekit",
+        "def emit(event, *, value):\n    return (event, value)\n",
+        (
+            "class Pulse:\n"
+            "    async def aemit(self, event, *, value):\n"
+            "        return (event, value)\n"
+        ),
+    )
+    diff = diff_wheels(old_root, new_root)
+    cands = pick_candidates(
+        "acmekit.emit",
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=("event", "value"),
+        call_kwargs=("value",),
+    )
+    assert any(row.get("async") for row in cands)
+
+    root = tmp_path / "app"
+    root.mkdir()
+    _write_pkg(
+        root,
+        "acmekit",
+        (new_root / "acmekit" / "__init__.py").read_text(encoding="utf-8"),
+    )
+    (root / "mod.py").write_text(
+        textwrap.dedent(
+            """\
+            import acmekit
+
+            def hit(name, value):
+                return acmekit.emit(name, value=value)
+            """
+        ),
+        encoding="utf-8",
+    )
+    rewrite = json.dumps(
+        {
+            "function_source": (
+                "def hit(name, value):\n"
+                "    return acmekit.Pulse().aemit(name, value=value)\n"
+            ),
+            "new_imports": [],
+        }
+    )
+    payload = {
+        "dependency": "acmekit",
+        "impacts": [
+            {
+                "dependency": "acmekit",
+                "from_version": "1.0.0",
+                "to_version": "2.0.0",
+                "change": "acmekit.emit removed",
+                "confidence": "high",
+                "source": "wheel",
+                "kind": "removed",
+                "symbol": "acmekit.emit",
+                "old": "acmekit.emit",
+                "new": "",
+                "candidates": cands,
+                "sites": [
+                    {
+                        "path": "mod.py",
+                        "line": 4,
+                        "expr": "acmekit.emit",
+                        "confidence": "high",
+                        "via_wrapper": False,
+                    }
+                ],
+            }
+        ],
+        "deprecations": [],
+        "diffed": ["acmekit"],
+        "notes": [],
+    }
+    client = FakeModelClient(responses=[rewrite, "sync caller"])
+    report = apply_sites(
+        sites_from_payload(payload),
+        ApplyConfig(
+            root=root,
+            settings=TokenFactorySettings.from_env(
+                api_key="test-key-not-for-logging", max_attempts=1
+            ),
+            write=True,
+            client=client,
+            site_cleared=lambda *_a, **_k: True,
+        ),
+    )
+    assert report.results[0].status in {
+        SiteStatus.FIXED_UNVERIFIED,
+        SiteStatus.FIXED_VERIFIED,
+        SiteStatus.FIXED_NEEDS_REVIEW,
+    }, (report.results[0].status, report.results[0].error)
+    assert "await" not in (root / "mod.py").read_text(encoding="utf-8")
+
+
+def test_monkeypatch_assignment_leftover_not_accepted(tmp_path: Path):
+    """A rewrite that leaves acmekit.Widget.render as an assignment target fails."""
+    import json
+    import textwrap
+
+    from conduit.apply.client import FakeModelClient
+    from conduit.apply.config import TokenFactorySettings
+    from conduit.apply.engine import ApplyConfig, apply_sites
+    from conduit.apply.impact_input import sites_from_payload
+    from conduit.apply.models import SiteStatus
+    from conduit.apply.prompts import propose_messages
+    from conduit.apply.context import build_context_pack
+
+    old_body = (
+        "class Widget:\n"
+        "    @classmethod\n"
+        "    def render(cls, *, text):\n"
+        "        return text\n"
+    )
+    new_body = (
+        "class Widgets:\n"
+        "    def render(self, *, messages):\n"
+        "        return messages\n"
+        "\n"
+        "class Client:\n"
+        "    def __init__(self):\n"
+        "        self.widgets = Widgets()\n"
+    )
+    old_root, new_root, fixtures = _wheel_pair(tmp_path, "acmekit", old_body, new_body)
+    diff = diff_wheels(old_root, new_root)
+    cands = pick_candidates(
+        "acmekit.Widget.render",
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get("acmekit.Widget.render"),
+        call_kwargs=("text",),
+    )
+    assert cands
+    assert any("Client(" in str(row["symbol"]) for row in cands)
+
+    # Keep acmekit out of the app tree so outside-in treats it as an external SDK.
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "mod.py").write_text(
+        textwrap.dedent(
+            """\
+            import acmekit
+
+            _orig = acmekit.Client().widgets.render
+
+            def _wrap(**kwargs):
+                kwargs.setdefault("text", "")
+                return _orig(**kwargs)
+
+            acmekit.Widget.render = _wrap
+
+            def show(text):
+                return acmekit.Client().widgets.render(messages=[{"text": text}])
+            """
+        ),
+        encoding="utf-8",
+    )
+    (root / "requirements.txt").write_text("acmekit==1.0.0\n", encoding="utf-8")
+
+    assign_site = sites_from_payload(
+        {
+            "dependency": "acmekit",
+            "impacts": [
+                {
+                    "dependency": "acmekit",
+                    "from_version": "1.0.0",
+                    "to_version": "2.0.0",
+                    "change": "acmekit.Widget.render removed",
+                    "confidence": "high",
+                    "source": "wheel",
+                    "kind": "removed",
+                    "symbol": "acmekit.Widget.render",
+                    "old": "acmekit.Widget.render",
+                    "new": "",
+                    "candidates": cands,
+                    "sites": [
+                        {
+                            "path": "mod.py",
+                            "line": 9,
+                            "expr": "acmekit.Widget.render",
+                            "confidence": "high",
+                            "via_wrapper": False,
+                        }
+                    ],
+                }
+            ],
+            "deprecations": [],
+            "diffed": ["acmekit"],
+            "notes": [],
+        }
+    )[0]
+    pack = build_context_pack(root, assign_site)
+    system = propose_messages(pack)[0][1]
+    assert "module-level instance" in system
+    assert "Never leave the removed name" in system
+
+    # Other sites already rewritten; fake model leaves the assignment target.
+    bad = json.dumps(
+        {
+            "function_source": "acmekit.Widget.render = _wrap",
+            "new_imports": [],
+        }
+    )
+    payload = {
+        "dependency": "acmekit",
+        "impacts": [
+            {
+                "dependency": "acmekit",
+                "from_version": "1.0.0",
+                "to_version": "2.0.0",
+                "change": "acmekit.Widget.render removed",
+                "confidence": "high",
+                "source": "wheel",
+                "kind": "removed",
+                "symbol": "acmekit.Widget.render",
+                "old": "acmekit.Widget.render",
+                "new": "",
+                "candidates": cands,
+                "sites": [
+                    {
+                        "path": "mod.py",
+                        "line": 9,
+                        "expr": "acmekit.Widget.render",
+                        "confidence": "high",
+                        "via_wrapper": False,
+                    }
+                ],
+            }
+        ],
+        "deprecations": [],
+        "diffed": ["acmekit"],
+        "notes": [],
+    }
+    client = FakeModelClient(responses=[bad, bad, bad])
+    report = apply_sites(
+        sites_from_payload(payload),
+        ApplyConfig(
+            root=root,
+            settings=TokenFactorySettings.from_env(
+                api_key="test-key-not-for-logging", max_attempts=2
+            ),
+            write=False,
+            client=client,
+            recheck_impact=True,
+            fixtures=fixtures,
+            allow_network=False,
+        ),
+    )
+    assert report.results[0].status == SiteStatus.NEEDS_HUMAN, (
+        report.results[0].status,
+        report.results[0].error,
+        report.results[0].why,
+    )
+    err = report.results[0].error or ""
+    assert "Widget.render" in err or "removed name" in err or "still breaks" in err
+
+
+def test_monkeypatch_via_module_level_instance_clears_impact(tmp_path: Path):
+    """Patching through one module-level Client instance is accepted; impact is clean."""
+    import json
+    import textwrap
+
+    from conduit.apply.client import FakeModelClient
+    from conduit.apply.config import TokenFactorySettings
+    from conduit.apply.engine import ApplyConfig, apply_sites
+    from conduit.apply.impact_input import sites_from_payload
+    from conduit.apply.models import SiteStatus
+    from conduit.impact.run import collect_impacts
+    from conduit.outside_in.analyze import analyze_repo
+
+    old_body = (
+        "class Widget:\n"
+        "    @classmethod\n"
+        "    def render(cls, *, text):\n"
+        "        return text\n"
+    )
+    new_body = (
+        "class Widgets:\n"
+        "    def render(self, *, messages):\n"
+        "        return messages\n"
+        "\n"
+        "class Client:\n"
+        "    def __init__(self):\n"
+        "        self.widgets = Widgets()\n"
+    )
+    old_root, new_root, fixtures = _wheel_pair(tmp_path, "acmekit", old_body, new_body)
+    diff = diff_wheels(old_root, new_root)
+    cands = pick_candidates(
+        "acmekit.Widget.render",
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get("acmekit.Widget.render"),
+        call_kwargs=("text",),
+    )
+
+    # Do not ship acmekit sources inside the app: local packages are not external.
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "requirements.txt").write_text("acmekit==1.0.0\n", encoding="utf-8")
+
+    # Reproduce: impact still flags the leftover assignment on a partial rewrite.
+    partial = textwrap.dedent(
+        """\
+        import acmekit
+
+        _orig = acmekit.Client().widgets.render
+
+        def _wrap(**kwargs):
+            kwargs.setdefault("text", "")
+            return _orig(**kwargs)
+
+        acmekit.Widget.render = _wrap
+
+        def show(text):
+            return acmekit.Client().widgets.render(messages=[{"text": text}])
+        """
+    )
+    (root / "mod.py").write_text(partial, encoding="utf-8")
+    sm = analyze_repo(root, service="acmekit")
+    impacts, _diffed, _notes = collect_impacts(
+        root,
+        sm,
+        fixtures=fixtures,
+        dep="acmekit",
+        from_version="1.0.0",
+        to_version="2.0.0",
+        allow_network=False,
+    )
+    leftover = [
+        (item.symbol, site.line, site.expr)
+        for item in impacts
+        for site in item.sites
+        if "Widget.render" in (site.expr or "")
+    ]
+    assert leftover, "partial rewrite must still flag the assignment target"
+
+    # Other sites migrated; only the assignment target still names the removed symbol.
+    (root / "mod.py").write_text(
+        textwrap.dedent(
+            """\
+            import acmekit
+
+            _client = acmekit.Client()
+            _orig = _client.widgets.render
+
+            def _wrap(**kwargs):
+                kwargs.setdefault("text", "")
+                return _orig(**kwargs)
+
+            acmekit.Widget.render = _wrap
+
+            def show(text):
+                return _client.widgets.render(messages=[{"text": text}])
+            """
+        ),
+        encoding="utf-8",
+    )
+    only_assign = json.dumps(
+        {
+            "function_source": "_client.widgets.render = _wrap",
+            "new_imports": [],
+        }
+    )
+    payload = {
+        "dependency": "acmekit",
+        "impacts": [
+            {
+                "dependency": "acmekit",
+                "from_version": "1.0.0",
+                "to_version": "2.0.0",
+                "change": "acmekit.Widget.render removed",
+                "confidence": "high",
+                "source": "wheel",
+                "kind": "removed",
+                "symbol": "acmekit.Widget.render",
+                "old": "acmekit.Widget.render",
+                "new": "",
+                "candidates": cands,
+                "sites": [
+                    {
+                        "path": "mod.py",
+                        "line": 10,
+                        "expr": "acmekit.Widget.render",
+                        "confidence": "high",
+                        "via_wrapper": False,
+                    }
+                ],
+            }
+        ],
+        "deprecations": [],
+        "diffed": ["acmekit"],
+        "notes": [],
+    }
+    client = FakeModelClient(responses=[only_assign, "patch via instance"])
+    report = apply_sites(
+        sites_from_payload(payload),
+        ApplyConfig(
+            root=root,
+            settings=TokenFactorySettings.from_env(
+                api_key="test-key-not-for-logging", max_attempts=2
+            ),
+            write=True,
+            client=client,
+            recheck_impact=True,
+            fixtures=fixtures,
+            allow_network=False,
+        ),
+    )
+    assert report.results[0].status in {
+        SiteStatus.FIXED_UNVERIFIED,
+        SiteStatus.FIXED_VERIFIED,
+        SiteStatus.FIXED_NEEDS_REVIEW,
+    }, (report.results[0].status, report.results[0].error, report.results[0].why)
+    final = (root / "mod.py").read_text(encoding="utf-8")
+    assert "Widget.render" not in final
+    assert "_client.widgets.render = _wrap" in final
+
+    sm = analyze_repo(root, service="acmekit")
+    impacts, _diffed, _notes = collect_impacts(
+        root,
+        sm,
+        fixtures=fixtures,
+        dep="acmekit",
+        from_version="1.0.0",
+        to_version="2.0.0",
+        allow_network=False,
+    )
+    assert not any(
+        "Widget" in (item.symbol or "") for item in impacts
+    ), [(item.symbol, [(s.line, s.expr) for s in item.sites]) for item in impacts]
