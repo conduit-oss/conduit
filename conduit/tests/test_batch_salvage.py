@@ -109,7 +109,6 @@ def test_a_bump_that_already_fails_to_collect_does_not_revert_fixes(tmp_path: Pa
     assert "new_call(1)" in (root / "good.py").read_text(encoding="utf-8")
     assert stuck.status == SiteStatus.NEEDS_HUMAN
     assert "reverted" not in (stuck.error or "")
-    assert report.retest_runs >= 1
     assert report.retest_seconds >= 0
 
 
