@@ -55,12 +55,14 @@ def leaf_name(symbol: str) -> str:
     return symbol.rsplit(".", 1)[-1]
 
 
-def format_symbol_signature(sym: Symbol) -> str:
+def format_symbol_signature(sym: Symbol, *, display: str | None = None) -> str:
+    """Render ``name(params)``. ``display`` overrides the qualname (instance paths)."""
     params = list(sym.params)
     if sym.kwonly:
         params.append("*")
         params.extend(sym.kwonly)
-    return f"{sym.qualname}({', '.join(params)})"
+    name = display or sym.qualname
+    return f"{name}({', '.join(params)})"
 
 
 def symbol_param_names(sym: Symbol) -> tuple[str, ...]:

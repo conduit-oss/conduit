@@ -81,8 +81,10 @@ def test_openai_chat_completions_create_in_top_candidates():
     """Recorded openai 0.28.1 -> 1.51.0: Completions.create beats TypedDict noise."""
     assert OAI_OLD.is_file() and OAI_NEW.is_file()
     diff = diff_wheels(OAI_OLD, OAI_NEW)
-    target = "openai.resources.chat.completions.Completions.create"
-    assert target in diff.added_signatures
+    assert any(
+        "completions.create" in name.lower() and "chat" in name.lower()
+        for name in diff.added_signatures
+    ), sorted(n for n in diff.added_signatures if "completion" in n.lower())[:20]
     cands = pick_candidates(
         "openai.ChatCompletion.create",
         diff.added_signatures,
@@ -93,7 +95,7 @@ def test_openai_chat_completions_create_in_top_candidates():
     assert cands
     top = [row["symbol"] for row in cands[:3]]
     assert any(
-        name.endswith("Completions.create") and "chat" in name.lower() for name in top
+        "completions.create" in name.lower() and "chat" in name.lower() for name in top
     ), top
 
 
@@ -125,7 +127,7 @@ def test_param_overlap_ranks_rename_over_token_noise(tmp_path: Path):
     diff = diff_wheels(old_root, new_root)
     removed = "acme.client.Client.fetch"
     assert removed not in {item.symbol for item in diff if item.kind == "added"}
-    assert any(name.endswith("Client.retrieve") for name in diff.added_signatures)
+    assert any(name.endswith("Client().retrieve") for name in diff.added_signatures)
     cands = pick_candidates(
         removed,
         diff.added_signatures,
@@ -134,7 +136,7 @@ def test_param_overlap_ranks_rename_over_token_noise(tmp_path: Path):
         call_kwargs=("id", "timeout"),
     )
     assert cands
-    assert cands[0]["symbol"].endswith("Client.retrieve"), [row["symbol"] for row in cands]
+    assert cands[0]["symbol"].endswith("Client().retrieve"), [row["symbol"] for row in cands]
 
 
 def test_plural_fold_and_leaf_prefer_callable_params():
@@ -157,3 +159,271 @@ def test_plural_fold_and_leaf_prefer_callable_params():
         call_kwargs=("messages", "model"),
     )
     assert cands[0]["symbol"].endswith("Completions.create")
+
+
+def _write_pkg(root: Path, name: str, body: str) -> Path:
+    pkg = root / name
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text(body, encoding="utf-8")
+    return pkg
+
+
+def test_instance_method_candidate_uses_holder_path(tmp_path: Path):
+    """Completion.create -> Client().completions.create, not Completions.create."""
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "new"
+    _write_pkg(
+        old_root,
+        "acmesdk",
+        "class Completion:\n"
+        "    @classmethod\n"
+        "    def create(cls, *, prompt: str, temperature: float = 0.0):\n"
+        "        return {'text': prompt}\n",
+    )
+    _write_pkg(
+        new_root,
+        "acmesdk",
+        "class Completions:\n"
+        "    def create(self, *, messages, temperature: float = 0.0):\n"
+        "        return {'text': messages[0]['content']}\n"
+        "\n"
+        "class Client:\n"
+        "    def __init__(self) -> None:\n"
+        "        self.completions = Completions()\n",
+    )
+    diff = diff_wheels(old_root, new_root)
+    cands = pick_candidates(
+        "acmesdk.Completion.create",
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get("acmesdk.Completion.create"),
+        call_kwargs=("prompt", "temperature"),
+    )
+    assert cands
+    symbols = [row["symbol"] for row in cands]
+    assert any(
+        "Client(" in name and "completions.create" in name for name in symbols
+    ), symbols
+    assert not any(
+        name.endswith("Completions.create") and "Client(" not in name for name in symbols
+    ), symbols
+    hit = next(row for row in cands if "Client(" in row["symbol"])
+    assert "messages" in hit["signature"]
+
+
+def test_instance_method_candidate_studio_frame_draw(tmp_path: Path):
+    """Panel.draw classmethod -> Studio(api_key).frame.draw with renamed kwarg."""
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "new"
+    _write_pkg(
+        old_root,
+        "acmekit",
+        "class Panel:\n"
+        "    @classmethod\n"
+        "    def draw(cls, *, size: int):\n"
+        "        return size\n",
+    )
+    _write_pkg(
+        new_root,
+        "acmekit",
+        "class Frame:\n"
+        "    def draw(self, *, width: int):\n"
+        "        return width\n"
+        "\n"
+        "class Studio:\n"
+        "    def __init__(self, api_key):\n"
+        "        self.frame = Frame()\n",
+    )
+    diff = diff_wheels(old_root, new_root)
+    cands = pick_candidates(
+        "acmekit.Panel.draw",
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get("acmekit.Panel.draw"),
+        call_kwargs=("size",),
+    )
+    assert cands
+    symbols = [row["symbol"] for row in cands]
+    assert any(
+        "Studio(api_key)" in name and "frame.draw" in name for name in symbols
+    ), symbols
+
+
+def test_classmethod_candidate_stays_class_level(tmp_path: Path):
+    """A real classmethod replacement is still shown as Class.method."""
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "new"
+    _write_pkg(
+        old_root,
+        "acmesdk",
+        "class Helper:\n"
+        "    @classmethod\n"
+        "    def build(cls, *, name: str):\n"
+        "        return name\n",
+    )
+    _write_pkg(
+        new_root,
+        "acmesdk",
+        "class Factory:\n"
+        "    @classmethod\n"
+        "    def build(cls, *, name: str):\n"
+        "        return name\n"
+        "\n"
+        "class Client:\n"
+        "    def __init__(self) -> None:\n"
+        "        self.factory = Factory()\n",
+    )
+    diff = diff_wheels(old_root, new_root)
+    cands = pick_candidates(
+        "acmesdk.Helper.build",
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=("name",),
+        call_kwargs=("name",),
+    )
+    assert cands
+    symbols = [row["symbol"] for row in cands]
+    assert any(name.endswith("Factory.build") for name in symbols), symbols
+    assert not any("Factory().build" in name for name in symbols), symbols
+
+
+def test_apply_follows_instance_candidate_path(tmp_path: Path, monkeypatch):
+    """Fake model uses the first candidate; rewrite constructs Client and passes 2.0."""
+    import json
+    import sys
+    import textwrap
+
+    from conduit.apply.client import FakeModelClient
+    from conduit.apply.engine import ApplyConfig, apply_sites
+    from conduit.apply.impact_input import sites_from_payload
+    from conduit.apply.models import SiteStatus
+    from conduit.apply.config import TokenFactorySettings
+
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "new"
+    _write_pkg(
+        old_root,
+        "acmesdk",
+        "class Completion:\n"
+        "    @classmethod\n"
+        "    def create(cls, *, prompt: str, temperature: float = 0.0):\n"
+        "        return {'text': prompt}\n",
+    )
+    new_body = (
+        "class Completions:\n"
+        "    def create(self, *, messages, temperature: float = 0.0):\n"
+        "        return {'text': messages[0]['content']}\n"
+        "\n"
+        "class Client:\n"
+        "    def __init__(self) -> None:\n"
+        "        self.completions = Completions()\n"
+    )
+    _write_pkg(new_root, "acmesdk", new_body)
+    diff = diff_wheels(old_root, new_root)
+    cands = pick_candidates(
+        "acmesdk.Completion.create",
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get("acmesdk.Completion.create"),
+        call_kwargs=("prompt",),
+    )
+    assert cands
+    assert "Client(" in cands[0]["symbol"]
+
+    root = tmp_path / "app"
+    root.mkdir()
+    # Ship 2.0 beside the app so apply's scratch copy can import it.
+    _write_pkg(root, "acmesdk", new_body)
+    (root / "mod.py").write_text(
+        textwrap.dedent(
+            """\
+            import acmesdk
+
+            def broken():
+                return acmesdk.Completion.create(prompt="hi")
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(root)
+
+    rewrite = json.dumps(
+        {
+            "function_source": (
+                "def broken():\n"
+                "    return acmesdk.Client().completions.create("
+                "messages=[{'content': 'hi'}])\n"
+            ),
+            "new_imports": [],
+        }
+    )
+    payload = {
+        "dependency": "acmesdk",
+        "impacts": [
+            {
+                "dependency": "acmesdk",
+                "from_version": "1.0",
+                "to_version": "2.0",
+                "change": "acmesdk.Completion.create removed",
+                "confidence": "high",
+                "source": "wheel",
+                "kind": "removed",
+                "symbol": "acmesdk.Completion.create",
+                "old": "acmesdk.Completion.create",
+                "new": "",
+                "candidates": cands,
+                "sites": [
+                    {
+                        "path": "mod.py",
+                        "line": 4,
+                        "expr": "acmesdk.Completion.create",
+                        "confidence": "high",
+                        "via_wrapper": False,
+                    }
+                ],
+            }
+        ],
+        "deprecations": [],
+        "diffed": ["acmesdk"],
+        "notes": [],
+    }
+    client = FakeModelClient(responses=[rewrite, "instance path"])
+    report = apply_sites(
+        sites_from_payload(payload),
+        ApplyConfig(
+            root=root,
+            settings=TokenFactorySettings.from_env(
+                api_key="test-key-not-for-logging", max_attempts=1
+            ),
+            write=True,
+            client=client,
+            site_cleared=lambda *_a, **_k: True,
+            test_cmd=(
+                "python3 -c \"import mod; "
+                "assert mod.broken() == {'text': 'hi'}; "
+                "assert 'Client(' in open('mod.py').read()\""
+            ),
+        ),
+    )
+    assert report.results[0].status in {
+        SiteStatus.FIXED_VERIFIED,
+        SiteStatus.FIXED_UNVERIFIED,
+        SiteStatus.FIXED_NEEDS_REVIEW,
+    }, (report.results[0].status, report.results[0].error, report.results[0].why)
+    text = (root / "mod.py").read_text(encoding="utf-8")
+    assert "Client(" in text
+    assert "Completions.create" not in text.replace("completions.create", "")
+    # Behavior check in-process against the 2.0 package shipped in the app root.
+    sys.path.insert(0, str(root))
+    try:
+        import importlib
+
+        for name in ("mod", "acmesdk"):
+            sys.modules.pop(name, None)
+        mod = importlib.import_module("mod")
+        assert mod.broken() == {"text": "hi"}
+    finally:
+        for name in ("mod", "acmesdk"):
+            sys.modules.pop(name, None)
+        if str(root) in sys.path:
+            sys.path.remove(str(root))
