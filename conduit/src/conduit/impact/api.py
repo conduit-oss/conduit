@@ -21,6 +21,9 @@ class Symbol:
     kwonly: tuple[str, ...]
     required: tuple[str, ...]
     deprecated: bool
+    # How a callable binds: ``instance`` / ``classmethod`` / ``staticmethod``, or
+    # empty for module-level functions and class objects.
+    binding: str = ""
 
 
 def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
@@ -139,14 +142,16 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
         )
     from conduit.impact.candidates import format_symbol_signature, symbol_param_names
 
-    added_signatures = {
-        name: format_symbol_signature(sym)
-        for name, sym in after.items()
-        if name not in before
-    }
-    added_params = {
-        name: symbol_param_names(sym) for name, sym in after.items() if name not in before
-    }
+    publish = _instance_publish_paths(new_root, after)
+    added_signatures: dict[str, str] = {}
+    added_params: dict[str, tuple[str, ...]] = {}
+    for name, sym in after.items():
+        if name in before:
+            continue
+        display = publish.get(name, name)
+        # Instance methods collapse onto one access path when re-exported.
+        added_signatures.setdefault(display, format_symbol_signature(sym, display=display))
+        added_params.setdefault(display, symbol_param_names(sym))
     before_params = {name: symbol_param_names(sym) for name, sym in before.items()}
     diff = _WheelDiff(changes)
     diff.return_classes = _return_classes(old_index)
@@ -375,6 +380,7 @@ def _api_from_cache(payload: dict) -> dict[str, Symbol] | None:
             kwonly=tuple(raw.get("kwonly") or ()),
             required=tuple(raw.get("required") or ()),
             deprecated=bool(raw.get("deprecated")),
+            binding=str(raw.get("binding") or ""),
         )
     return found
 
@@ -402,7 +408,7 @@ def _class_methods(node: ast.ClassDef) -> list[ast.AST]:
 
 
 def _clone(qual: str, sym: Symbol) -> Symbol:
-    return Symbol(qual, sym.params, sym.kwonly, sym.required, sym.deprecated)
+    return Symbol(qual, sym.params, sym.kwonly, sym.required, sym.deprecated, sym.binding)
 
 
 def _dynamic_members(
@@ -648,18 +654,32 @@ def _apply_lazy_reexports(
                         continue
                     found.setdefault(
                         public,
-                        Symbol(public, sym.params, sym.kwonly, sym.required, sym.deprecated),
+                        Symbol(
+                            public,
+                            sym.params,
+                            sym.kwonly,
+                            sym.required,
+                            sym.deprecated,
+                            sym.binding,
+                        ),
                     )
                 continue
             qual = f"{target}.{name}"
             sym = all_symbols.get(qual)
             public = f"{module}.{name}"
             if sym is None:
-                found.setdefault(public, Symbol(public, (), (), (), False))
+                found.setdefault(public, Symbol(public, (), (), (), False, ""))
             else:
                 found.setdefault(
                     public,
-                    Symbol(public, sym.params, sym.kwonly, sym.required, sym.deprecated),
+                    Symbol(
+                        public,
+                        sym.params,
+                        sym.kwonly,
+                        sym.required,
+                        sym.deprecated,
+                        sym.binding,
+                    ),
                 )
 
 
@@ -816,10 +836,267 @@ def _symbol(qualname: str, node: ast.AST) -> Symbol:
             None,
         )
         params, kwonly, required = _params(init) if init is not None else ((), (), ())
-        return Symbol(qualname, params, kwonly, required, _deprecated(node) or (init is not None and _deprecated(init)))
+        return Symbol(
+            qualname,
+            params,
+            kwonly,
+            required,
+            _deprecated(node) or (init is not None and _deprecated(init)),
+            "",
+        )
     assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     params, kwonly, required = _params(node)
-    return Symbol(qualname, params, kwonly, required, _deprecated(node))
+    return Symbol(qualname, params, kwonly, required, _deprecated(node), _binding_kind(node))
+
+
+def _binding_kind(node: ast.AST) -> str:
+    """``instance`` / ``classmethod`` / ``staticmethod``, or empty for plain functions."""
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return ""
+    for deco in node.decorator_list:
+        label = _callable_name(deco)
+        if label == "classmethod":
+            return "classmethod"
+        if label == "staticmethod":
+            return "staticmethod"
+    args = [*node.args.posonlyargs, *node.args.args]
+    if args and args[0].arg == "self":
+        return "instance"
+    if args and args[0].arg == "cls":
+        return "classmethod"
+    return ""
+
+
+def _instance_publish_paths(root: Path, symbols: dict[str, Symbol]) -> dict[str, str]:
+    """Map instance-method qualnames to ``Owner().attr.method`` access paths."""
+    holders = _instance_holders(root)
+    published: dict[str, str] = {}
+    for name, sym in symbols.items():
+        if sym.binding != "instance":
+            continue
+        owner, _, method = name.rpartition(".")
+        if not owner or not method or method == "__init__":
+            continue
+        published[name] = _format_instance_access(owner, method, holders, symbols)
+    return published
+
+
+def _format_instance_access(
+    owner: str,
+    method: str,
+    holders: dict[str, list[tuple[str, str]]],
+    symbols: dict[str, Symbol],
+) -> str:
+    chain = _holder_chain(owner, holders)
+    if not chain:
+        # Re-exports keep the public owner name but holders are keyed by the
+        # defining class; reuse a same-leaf holder chain when present.
+        leaf = owner.rsplit(".", 1)[-1]
+        alts = [held for held in holders if held.rsplit(".", 1)[-1] == leaf]
+        alts.sort(key=lambda held: (-_path_prefix_len(owner, held), held.count("."), len(held)))
+        for held in alts:
+            chain = _holder_chain(held, holders)
+            if chain:
+                break
+    if not chain:
+        return f"{_ctor_call(owner, symbols)}.{method}"
+    root, _attr = chain[0]
+    parts = [_ctor_call(root, symbols), *[attr for _holder, attr in chain], method]
+    return ".".join(parts)
+
+
+def _path_prefix_len(left: str, right: str) -> int:
+    shared = 0
+    for a, b in zip(left.split("."), right.split(".")):
+        if a != b:
+            break
+        shared += 1
+    return shared
+
+
+def _ctor_call(qual: str, symbols: dict[str, Symbol]) -> str:
+    sym = symbols.get(qual)
+    args = list(sym.required) if sym is not None else []
+    return f"{qual}({', '.join(args)})"
+
+
+def _holder_chain(
+    type_qual: str, holders: dict[str, list[tuple[str, str]]]
+) -> list[tuple[str, str]]:
+    """``[(root, attr), ...]`` walking down from a constructing owner to ``type_qual``.
+
+    Empty when nothing holds ``type_qual`` — callers use ``Type().method`` instead.
+    When several holders exist, prefer the longest chain to a root (e.g. Client.chat
+    then completions, not a same-named sibling attribute on Client).
+    """
+    # parent_edge[held] = (holder, attr) chosen for the deepest path to a root.
+    best_edges: list[tuple[str, str]] | None = None
+
+    def walk(node: str, edges: list[tuple[str, str]], seen: set[str]) -> None:
+        nonlocal best_edges
+        parents = holders.get(node) or []
+        if not parents:
+            if edges and (best_edges is None or len(edges) > len(best_edges)):
+                best_edges = list(edges)
+            return
+        for parent, attr in parents:
+            if not parent or parent in seen or parent == node:
+                continue
+            edges.append((parent, attr))
+            seen.add(parent)
+            walk(parent, edges, seen)
+            seen.discard(parent)
+            edges.pop()
+
+    walk(type_qual, [], {type_qual})
+    if not best_edges:
+        return []
+    best_edges.reverse()
+    return best_edges
+
+
+def _instance_holders(root: Path) -> dict[str, list[tuple[str, str]]]:
+    """``held_type -> [(holder_class, attr), ...]`` from ``__init__``, annotations, properties."""
+    found: dict[str, list[tuple[str, str]]] = {}
+    class_nodes: list[tuple[str, str, ast.ClassDef, dict[str, str]]] = []
+    for py in sorted(root.rglob("*.py")):
+        if not py.is_file() or _skipped(py, root):
+            continue
+        module = _module_name(py, root)
+        if not module:
+            continue
+        try:
+            tree = ast.parse(py.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+        package = module if py.name == "__init__.py" else module.rsplit(".", 1)[0]
+        bindings, _stars = _bind_imports(module, package, tree)
+        local_classes = {
+            node.name: f"{module}.{node.name}"
+            for node in _module_level(tree)
+            if isinstance(node, ast.ClassDef)
+        }
+        resolve_names = {**bindings, **local_classes}
+        for node in _module_level(tree):
+            if isinstance(node, ast.ClassDef) and _public(node.name):
+                class_nodes.append((f"{module}.{node.name}", module, node, resolve_names))
+
+    class_set = {qual for qual, _module, _node, _names in class_nodes}
+
+    def resolve(expr: ast.AST | None, names: dict[str, str]) -> str:
+        if expr is None:
+            return ""
+        if isinstance(expr, ast.Call):
+            return resolve(expr.func, names)
+        if isinstance(expr, ast.Name):
+            return names.get(expr.id) or ""
+        if isinstance(expr, ast.Attribute):
+            parts: list[str] = []
+            cur: ast.AST = expr
+            while isinstance(cur, ast.Attribute):
+                parts.append(cur.attr)
+                cur = cur.value
+            if not isinstance(cur, ast.Name):
+                return ""
+            root_name = names.get(cur.id) or cur.id
+            return ".".join([root_name, *reversed(parts)])
+        if isinstance(expr, ast.Subscript):
+            return resolve(expr.value, names)
+        return ""
+
+    def add(held: str, holder: str, attr: str) -> None:
+        if not held or not holder or not attr or not _public(attr):
+            return
+        if held not in class_set:
+            leaf = held.rsplit(".", 1)[-1]
+            matches = [qual for qual in class_set if qual.rsplit(".", 1)[-1] == leaf]
+            if not matches:
+                return
+            # Prefer the defining module that shares the longest path prefix with
+            # the unresolved name, then the shortest remaining qualname so
+            # ``resources.Completions`` maps to ``resources.completions.Completions``
+            # rather than ``resources.chat.completions.Completions``.
+            prefix = held.rpartition(".")[0]
+
+            def rank(qual: str) -> tuple[int, int, int]:
+                shared = 0
+                for a, b in zip(prefix.split("."), qual.split(".")):
+                    if a != b:
+                        break
+                    shared += 1
+                return (-shared, qual.count("."), len(qual))
+
+            matches.sort(key=rank)
+            if len(matches) > 1 and rank(matches[0]) == rank(matches[1]):
+                return
+            held = matches[0]
+        bucket = found.setdefault(held, [])
+        item = (holder, attr)
+        if item not in bucket:
+            bucket.append(item)
+
+    for qual, _module, node, names in class_nodes:
+        for child in _class_methods(node):
+            if isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
+                held = resolve(child.annotation, names)
+                if held:
+                    add(held, qual, child.target.id)
+                if child.value is not None:
+                    held = resolve(child.value, names)
+                    if held:
+                        add(held, qual, child.target.id)
+            elif isinstance(child, ast.Assign):
+                held = resolve(child.value, names)
+                if not held:
+                    continue
+                for target in child.targets:
+                    if isinstance(target, ast.Name) and _public(target.id):
+                        add(held, qual, target.id)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if child.name == "__init__":
+                    for stmt in _walk_function(child):
+                        if isinstance(stmt, ast.Assign):
+                            for target in stmt.targets:
+                                if (
+                                    isinstance(target, ast.Attribute)
+                                    and isinstance(target.value, ast.Name)
+                                    and target.value.id == "self"
+                                    and _public(target.attr)
+                                ):
+                                    held = resolve(stmt.value, names)
+                                    if held:
+                                        add(held, qual, target.attr)
+                        elif (
+                            isinstance(stmt, ast.AnnAssign)
+                            and isinstance(stmt.target, ast.Attribute)
+                            and isinstance(stmt.target.value, ast.Name)
+                            and stmt.target.value.id == "self"
+                            and _public(stmt.target.attr)
+                        ):
+                            held = resolve(stmt.value or stmt.annotation, names)
+                            if held:
+                                add(held, qual, stmt.target.attr)
+                elif _is_property(child):
+                    held = ""
+                    if child.returns is not None:
+                        held = resolve(child.returns, names)
+                    if not held:
+                        for expr in _return_exprs(child):
+                            held = resolve(expr, names)
+                            if held:
+                                break
+                    if held:
+                        add(held, qual, child.name)
+    return found
+
+
+def _is_property(node: ast.AST) -> bool:
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    for deco in node.decorator_list:
+        if _callable_name(deco) in {"property", "cached_property"}:
+            return True
+    return False
 
 
 def _params(node: ast.AST | None) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
