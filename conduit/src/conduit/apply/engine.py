@@ -22,6 +22,7 @@ from conduit.apply.covered import LineRecord, block_reach, describe, recording, 
 from conduit.apply.context import (
     ContextError,
     build_context_pack,
+    class_body_field_span,
     enclosing_function,
     is_import_span,
     module_statement,
@@ -69,7 +70,14 @@ from conduit.apply.testrun import (
     select_pytest,
 )
 from conduit.apply.change_why import caught, caught_keys, change_why
-from conduit.apply.dropped import DROPPED, content_dropped, import_swap_why
+from conduit.apply.dropped import (
+    DROPPED,
+    content_dropped,
+    delete_record_field,
+    import_swap_why,
+    record_field_use_sites,
+    splat_record_field,
+)
 from conduit.apply.producers import repo_producers
 from conduit.apply.typecheck import FLOWS, parameter_brief, structured_requirements
 from conduit.apply.verify import remaining_breaks
@@ -1378,6 +1386,10 @@ def _apply_one(
             context=pack,
         )
 
+    mechanical = _apply_splat_record_field(site, config, pack, report, sink=sink)
+    if mechanical is not None:
+        return mechanical
+
     if client is None:
         return SiteResult(
             site=site,
@@ -1538,6 +1550,119 @@ def _apply_one(
         error=last_error.split("\nNew release signatures", 1)[0].split("\nWhat it requires", 1)[0]
         or "max attempts exhausted",
         context=pack,
+    )
+
+
+def _apply_splat_record_field(
+    site: ImpactSite,
+    config: ApplyConfig,
+    pack: ContextPack,
+    report: ApplyReport,
+    *,
+    sink: dict[str, Any] | None = None,
+) -> SiteResult | None:
+    """Delete a splat-attributed record field declaration with no model call.
+
+    Sites whose expr is ``Record.field → call`` (Fix F attribution) name a
+    class-body field that only existed to feed a removed callee keyword. When
+    the field is not read elsewhere, drop its ``AnnAssign`` / ``Assign`` span
+    deterministically and re-run the usual recheck. Other reads become
+    needs-human with those use sites listed.
+    """
+    parsed = splat_record_field(site.expr)
+    if parsed is None:
+        return None
+    if site.kind and site.kind not in {"param_removed", "param_renamed"}:
+        return None
+    record, field = parsed
+    if site.old_signature and site.old_signature != field:
+        return None
+    span_info = class_body_field_span(pack.full_source, site.line)
+    if span_info is None:
+        return None
+    start, end, name, class_name = span_info
+    if name != field or class_name != record:
+        return None
+    uses = record_field_use_sites(
+        config.root, record, field, skip_path=site.path, skip_lines=(start, end)
+    )
+    if uses:
+        listed = "; ".join(uses)
+        return SiteResult(
+            site=site,
+            status=SiteStatus.NEEDS_HUMAN,
+            error=(
+                f"cannot delete {record}.{field}: still read elsewhere "
+                f"({listed})"
+            ),
+            context=pack,
+            attempts=0,
+        )
+    try:
+        patched, span = delete_record_field(pack.full_source, site.line, field)
+    except ValueError as exc:
+        return SiteResult(
+            site=site,
+            status=SiteStatus.NEEDS_HUMAN,
+            error=str(exc),
+            context=pack,
+            attempts=0,
+        )
+    diff = unified_diff_for(pack.file_path, pack.full_source, patched)
+    drops: dict[str, Any] = {}
+    try:
+        flows = _verify_site_cleared(config, site, patched, span, drops)
+        tests_ok, test_err, record_cov = _run_tests(config, site, patched)
+    except RecheckError as exc:
+        return SiteResult(
+            site=site,
+            status=SiteStatus.NEEDS_HUMAN,
+            error=str(exc).split("\nNew release signatures", 1)[0],
+            diff=diff,
+            context=pack,
+            attempts=0,
+        )
+    except PatchError as exc:
+        return SiteResult(
+            site=site,
+            status=SiteStatus.NEEDS_HUMAN,
+            error=str(exc),
+            diff=diff,
+            context=pack,
+            attempts=0,
+        )
+    if not tests_ok:
+        return SiteResult(
+            site=site,
+            status=SiteStatus.NEEDS_HUMAN,
+            error=trim_test_feedback(test_err or "tests failed"),
+            diff=diff,
+            context=pack,
+            attempts=0,
+        )
+    why = f"Removed `{record}.{field}` (no longer accepted by the callee)."
+    status = SiteStatus.FIXED_VERIFIED if config.test_cmd else SiteStatus.FIXED_UNVERIFIED
+    block = "".join(patched.splitlines(keepends=True)[span[0] - 1 : span[1]])
+    if config.test_cmd:
+        unproven = _uncovered_why(record_cov, site.path, pack.full_source, block, why)
+        if unproven:
+            status, why = SiteStatus.FIXED_NOT_COVERED, unproven
+    note = drops.get("note") or ""
+    if note:
+        why = f"{why} {note}".strip()
+    if config.write:
+        _write_file(config.root, site.path, patched)
+    if sink is not None:
+        sink.update(block=block, tokens=0, flows=flows)
+    return SiteResult(
+        site=site,
+        status=status,
+        why=why,
+        diff=diff,
+        attempts=0,
+        context=pack,
+        dropped=list(drops.get("names") or []),
+        dropped_note=note,
     )
 
 

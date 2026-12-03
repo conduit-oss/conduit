@@ -11,10 +11,155 @@ from __future__ import annotations
 
 import ast
 from contextvars import ContextVar
+from pathlib import Path
 from typing import Any
 
 #: Set around the per-site check; ``_type_breaks`` fills ``{"names": [...], "note": str}``.
 DROPPED: ContextVar[dict[str, Any] | None] = ContextVar("conduit_dropped", default=None)
+
+
+def splat_record_field(expr: str) -> tuple[str, str] | None:
+    """Parse ``Record.field → call`` splat attribution into ``(Record, field)``."""
+    if "→" not in (expr or ""):
+        return None
+    left = expr.split("→", 1)[0].strip()
+    if "." not in left:
+        return None
+    record, field = left.rsplit(".", 1)
+    if not record.isidentifier() or not field.isidentifier():
+        return None
+    return record, field
+
+
+def delete_record_field(source: str, line: int, field: str) -> tuple[str, tuple[int, int]]:
+    """Remove the class-body field declaration at ``line`` naming ``field``.
+
+    Uses the ``AnnAssign`` / ``Assign`` span (multi-line defaults and a trailing
+    comment on the last line included). When the class body would become empty,
+    inserts ``pass``; a remaining docstring alone is left as-is. Returns the
+    patched source and the 1-based span that replaced the declaration.
+    """
+    from conduit.apply.context import class_body_field_span
+
+    span = class_body_field_span(source, line)
+    if span is None:
+        raise ValueError(f"no record field declaration at line {line}")
+    start, end, name, class_name = span
+    if name != field:
+        raise ValueError(f"line {line} declares {name!r}, expected {field!r}")
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        raise ValueError(f"cannot parse source: {exc}") from exc
+    klass = _class_named(tree, class_name)
+    if klass is None:
+        raise ValueError(f"class {class_name!r} not found")
+    target = _field_stmt(klass, start, end, field)
+    if target is None:
+        raise ValueError(f"field {field!r} not found in {class_name}")
+    lines = source.splitlines(keepends=True)
+    remaining = [stmt for stmt in klass.body if stmt is not target]
+    indent = _leading_ws(lines[start - 1]) if 0 < start <= len(lines) else "    "
+    if not remaining:
+        replacement = [f"{indent}pass\n"]
+    else:
+        replacement = []
+    patched_lines = lines[: start - 1] + replacement + lines[end:]
+    patched = "".join(patched_lines)
+    try:
+        ast.parse(patched)
+    except SyntaxError as exc:
+        raise ValueError(f"deleting {class_name}.{field} leaves invalid syntax: {exc}") from exc
+    if replacement:
+        return patched, (start, start)
+    return patched, (start, max(start - 1, 1))
+
+
+def record_field_use_sites(
+    root: Path,
+    record: str,
+    field: str,
+    *,
+    skip_path: str = "",
+    skip_lines: tuple[int, int] | None = None,
+) -> list[str]:
+    """Other repo uses of ``record.field`` that block silent deletion.
+
+    Reports attribute reads (``params.field``) and constructor keywords
+    (``Record(field=...)``), as ``path:line <code>``.
+    """
+    found: list[str] = []
+    skip = skip_path.replace("\\", "/")
+    for path in sorted(root.rglob("*.py")):
+        if any(part.startswith(".") or part in {"__pycache__", "venv", ".venv"} for part in path.parts):
+            continue
+        try:
+            rel = str(path.relative_to(root)).replace("\\", "/")
+        except ValueError:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+            tree = ast.parse(text)
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+        lines = text.splitlines()
+        for node in ast.walk(tree):
+            hits = _field_use_nodes(node, record, field)
+            for hit_line, label in hits:
+                if skip and rel == skip and skip_lines and skip_lines[0] <= hit_line <= skip_lines[1]:
+                    continue
+                code = lines[hit_line - 1].strip() if 0 < hit_line <= len(lines) else label
+                item = f"{rel}:{hit_line} {code}"
+                if item not in found:
+                    found.append(item)
+    return found
+
+
+def _class_named(tree: ast.AST, name: str) -> ast.ClassDef | None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == name:
+            return node
+    return None
+
+
+def _field_stmt(
+    klass: ast.ClassDef, start: int, end: int, field: str
+) -> ast.stmt | None:
+    for stmt in klass.body:
+        stmt_end = getattr(stmt, "end_lineno", None) or stmt.lineno
+        if stmt.lineno != start or stmt_end != end:
+            continue
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == field:
+            return stmt
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id == field
+        ):
+            return stmt
+    return None
+
+
+def _leading_ws(line: str) -> str:
+    return line[: len(line) - len(line.lstrip(" \t"))]
+
+
+def _field_use_nodes(node: ast.AST, record: str, field: str) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    if isinstance(node, ast.Attribute) and node.attr == field and isinstance(getattr(node, "ctx", None), ast.Load):
+        out.append((node.lineno, ast.unparse(node)))
+    if isinstance(node, ast.Call):
+        callee = ""
+        if isinstance(node.func, ast.Name):
+            callee = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            callee = node.func.attr
+        if callee == record:
+            for kw in node.keywords:
+                if kw.arg == field:
+                    out.append((kw.lineno or node.lineno, f"{record}({field}=...)"))
+    return out
 
 
 def _dump(node: ast.AST) -> str:
