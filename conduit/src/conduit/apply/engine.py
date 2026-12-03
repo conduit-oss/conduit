@@ -314,7 +314,9 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             moved = _relocate(scratch, site, texts_of[id(site)])
             sink: dict[str, Any] = {"site": site}
             routes.key = id(site)
-            blocked = _unfixed_feeder(work, report, slots, accepted, id(site), upfront=True)
+            blocked = _unfixed_feeder(
+                work, report, slots, accepted, id(site), upfront=True, consumer=site
+            )
             if blocked:
                 # Not rewritten against a base that is still broken.
                 result = SiteResult(site=site, status=SiteStatus.NEEDS_HUMAN, error=blocked, why=blocked)
@@ -1757,20 +1759,22 @@ def _route_breaks(
     span: tuple[int, int],
     breaks: list[tuple[str, str]],
 ) -> list[tuple[str, str]]:
-    """Hand a read that lives in another accepted rewrite back to that rewrite.
+    """Hand a finding that belongs to another site's rewrite back to that site.
 
-    A finding inside this rewrite stays here. A finding in a helper this batch
-    did not rewrite stays here too, so the caller still has to stop passing the
-    value on. Only a read inside some other site's accepted rewrite moves.
+    A finding about *this* site's expression inside the rewritten span stays
+    here. A finding about another batch site's symbol — even when that other
+    site shares this function — is deferred so a correct lead hunk is kept.
+    A finding in a helper this batch did not rewrite stays here too, so the
+    caller still has to stop passing the value on.
     """
     routes = config.routes
     if routes is None:
         return breaks
     kept: list[tuple[str, str]] = []
     for text, symbol in breaks:
-        owner = _finding_owner(config.root, routes, site, patched, span, text)
+        owner = _finding_owner(config.root, routes, site, patched, span, text, symbol)
         if owner is None:
-            later = _upcoming_owner(config.root, routes, site, span, text)
+            later = _upcoming_owner(config.root, routes, site, span, text, symbol)
             if later is not None:
                 # That site's rewrite gets it in its prompt, and is not verified
                 # while the read is still in it.
@@ -1788,6 +1792,18 @@ def _route_breaks(
     return kept
 
 
+def _finding_matches_site(site: ImpactSite, text: str, symbol: str = "") -> bool:
+    """True when a recheck finding is about this site's symbol or expression."""
+    if symbol and site.symbol and symbol == site.symbol:
+        return True
+    expr = (site.expr or "").strip()
+    if expr and expr in text:
+        return True
+    if site.symbol and site.symbol in text:
+        return True
+    return False
+
+
 def _finding_owner(
     root: Path,
     routes: _RouteState,
@@ -1795,22 +1811,36 @@ def _finding_owner(
     patched: str,
     span: tuple[int, int],
     text: str,
+    symbol: str = "",
 ) -> int | None:
     located = _finding_at(text)
     if located is None:
         return None
     path, line = located
-    if _path_match(path, site.path) and span[0] <= line <= span[1]:
+    inside = _path_match(path, site.path) and span[0] <= line <= span[1]
+    # Own-symbol findings inside this span stay with the site under check.
+    if inside and _finding_matches_site(site, text, symbol):
         return None
     for key, sink in routes.accepted.items():
         if key == routes.key:
             continue
-        site_path = sink["site"].path.replace("\\", "/")
+        other = sink["site"]
+        site_path = other.path.replace("\\", "/")
         if not _path_match(path, site_path):
             continue
-        body = patched if _path_match(path, site.path) else _read(root / sink["site"].path)
+        # Inside a shared span: only hand off findings about the other symbol.
+        if inside and not _finding_matches_site(other, text, symbol):
+            continue
+        body = patched if _path_match(path, site.path) else _read(root / other.path)
         bounds = _span_in(body, sink.get("block") or "")
         if bounds is not None and bounds[0] <= line <= bounds[1]:
+            return key
+        if (
+            inside
+            and other.symbol
+            and other.symbol != site.symbol
+            and _finding_matches_site(other, text, symbol)
+        ):
             return key
     return None
 
@@ -2090,8 +2120,8 @@ def _final_recheck(
                 breaks = []
             span = span or (site.line, site.line)
             findings: list[str] = []
-            for text, _symbol in breaks:
-                owner = _accepted_owner(scratch, accepted, key, span, site.path, text)
+            for text, symbol in breaks:
+                owner = _accepted_owner(scratch, accepted, key, span, site.path, text, symbol)
                 if owner is None:
                     findings.append(text)
                 elif text not in handed.setdefault(owner, []):
@@ -2238,18 +2268,28 @@ def _unfixed_feeder(
     key: int,
     *,
     upfront: bool = False,
+    consumer: ImpactSite | None = None,
 ) -> str:
     """Reason text when a site this one depends on ended needs-human; else empty.
 
-    ``upfront``: checked before the rewrite, which then does not happen."""
+    ``upfront``: checked before the rewrite, which then does not happen.
+
+    A feeder that failed only because of this consumer's lines (or other
+    not-yet-fixed peers) is not a hard block — that is mutual ordering
+    pressure; each correct hunk is still attempted in turn.
+    """
     routes = work.routes if work is not None else None
     if routes is None:
         return ""
+    if consumer is None and key in slots:
+        consumer = report.results[slots[key]].site
     for other in routes.feeders.get(key, []):
         if other in accepted or other not in slots:
             continue
         result = report.results[slots[other]]
         if result.status != SiteStatus.NEEDS_HUMAN:
+            continue
+        if _feeder_blocked_only_by_peers(result, consumer, report, slots, accepted, routes, other):
             continue
         where = f"{result.site.path}:{result.site.line}"
         if routes.edge_kind.get((key, other)) == "import":
@@ -2262,6 +2302,51 @@ def _unfixed_feeder(
             return head + ", so this rewrite builds on code that is not there"
         return head + ", so the value this rewrite expects never arrives"
     return ""
+
+
+def _feeder_blocked_only_by_peers(
+    feeder: SiteResult,
+    consumer: ImpactSite | None,
+    report: ApplyReport,
+    slots: dict[int, int],
+    accepted: dict[int, dict[str, Any]],
+    routes: _RouteState,
+    feeder_key: int,
+) -> bool:
+    """True when the feeder's needs-human reason cites only peer sites' lines."""
+    message = feeder.error or feeder.why or ""
+    if "rewrite still breaks" not in message and "still uses" not in message:
+        return False
+    cited = [(p.replace("\\", "/"), int(n)) for p, n in re.findall(r"([^:\s][^:\n]*):(\d+)\b", message)]
+    if not cited:
+        return False
+    peer_lines = _peer_site_lines(report, slots, accepted, routes, feeder_key, consumer)
+    if not peer_lines:
+        return False
+    return all((path, line) in peer_lines for path, line in cited)
+
+
+def _peer_site_lines(
+    report: ApplyReport,
+    slots: dict[int, int],
+    accepted: dict[int, dict[str, Any]],
+    routes: _RouteState,
+    feeder_key: int,
+    consumer: ImpactSite | None,
+) -> set[tuple[str, int]]:
+    """Lines owned by not-yet-accepted peers (upcoming, pending, or the consumer)."""
+    out: set[tuple[str, int]] = set()
+    if consumer is not None:
+        out.add((consumer.path.replace("\\", "/"), consumer.line))
+    for key, (site, _text) in routes.upcoming.items():
+        if key != feeder_key:
+            out.add((site.path.replace("\\", "/"), site.line))
+    for key, index in slots.items():
+        if key == feeder_key or key in accepted:
+            continue
+        site = report.results[index].site
+        out.add((site.path.replace("\\", "/"), site.line))
+    return out
 
 
 def _repeated_decorator(patched: str, span: tuple[int, int]) -> str:
@@ -2282,17 +2367,38 @@ def _repeated_decorator(patched: str, span: tuple[int, int]) -> str:
 
 
 def _accepted_owner(
-    scratch: Path, accepted: dict[int, dict[str, Any]], key: int, span: tuple[int, int], path: str, text: str
+    scratch: Path,
+    accepted: dict[int, dict[str, Any]],
+    key: int,
+    span: tuple[int, int],
+    path: str,
+    text: str,
+    symbol: str = "",
 ) -> int | None:
     """The other accepted rewrite whose block holds this finding, if any."""
     located = _finding_at(text)
-    if located is None or (_path_match(located[0], path) and span[0] <= located[1] <= span[1]):
+    if located is None:
+        return None
+    site = accepted[key]["site"]
+    inside = _path_match(located[0], path) and span[0] <= located[1] <= span[1]
+    # Own-symbol finding inside this span stays here.
+    if inside and _finding_matches_site(site, text, symbol):
         return None
     for other, sink in accepted.items():
         if other == key or not _path_match(located[0], sink["site"].path):
             continue
-        bounds = _span_in(_read(scratch / sink["site"].path), sink.get("block") or "")
+        other_site = sink["site"]
+        if inside and not _finding_matches_site(other_site, text, symbol):
+            continue
+        bounds = _span_in(_read(scratch / other_site.path), sink.get("block") or "")
         if bounds is not None and bounds[0] <= located[1] <= bounds[1]:
+            return other
+        if (
+            inside
+            and other_site.symbol
+            and other_site.symbol != site.symbol
+            and _finding_matches_site(other_site, text, symbol)
+        ):
             return other
     return None
 
@@ -2564,16 +2670,31 @@ def _producer_rewrites(config: ApplyConfig, pack: ContextPack) -> list[dict[str,
     return out
 
 
-def _upcoming_owner(root: Path, routes: _RouteState, site: ImpactSite, span: tuple[int, int], text: str) -> int | None:
-    """The not-yet-rewritten site whose function holds this finding, if any."""
+def _upcoming_owner(
+    root: Path,
+    routes: _RouteState,
+    site: ImpactSite,
+    span: tuple[int, int],
+    text: str,
+    symbol: str = "",
+) -> int | None:
+    """The not-yet-rewritten site whose function holds this finding, if any.
+
+    Outside this span, location in the other's function is enough (masked reads
+    in a helper, sibling same-expr sites). Inside a shared span, only findings
+    about another site's symbol are handed off; own-symbol findings stay here.
+    """
     located = _finding_at(text)
     if located is None:
         return None
     path, line = located
-    if _path_match(path, site.path) and span[0] <= line <= span[1]:
+    inside = _path_match(path, site.path) and span[0] <= line <= span[1]
+    if inside and _finding_matches_site(site, text, symbol):
         return None
     for key, (other, line_text) in routes.upcoming.items():
         if not _path_match(path, other.path):
+            continue
+        if inside and not _finding_matches_site(other, text, symbol):
             continue
         moved = _relocate(root, other, line_text) or other
         try:
