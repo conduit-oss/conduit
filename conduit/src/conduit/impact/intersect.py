@@ -453,6 +453,11 @@ def _param_used(chain: Chain, name: str) -> bool:
     for param in (*chain.params, *chain.site_keywords):
         if param.lower() == wanted:
             return True
+    # A splat of a local record may list the field only under param_origins
+    # (declaration line) when params/site_keywords did not expand it.
+    for param, *_rest in chain.param_origins:
+        if param.lower() == wanted:
+            return True
     return False
 
 

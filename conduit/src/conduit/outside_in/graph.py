@@ -2891,9 +2891,17 @@ def _dict_key_origins(
             for key in node.keys
             if isinstance(key, ast.Constant) and isinstance(key.value, str)
         ]
+    record = _record_field_origins(node, unit, enclosing, depth)
+    if record:
+        return record
     if isinstance(node, ast.Call) and _is_dict_constructor(node):
         lineno = getattr(node, "lineno", 0) or 0
-        return _dict_introductions(node, "dict", lineno)
+        found = _dict_introductions(node, "dict", lineno)
+        # ``dict(local_record)`` — positional mapping built from a NamedTuple /
+        # dataclass / TypedDict instance, not from keyword arguments.
+        if not found and len(node.args) == 1 and not node.keywords:
+            found = _record_field_origins(node.args[0], unit, enclosing, depth + 1)
+        return found
     if isinstance(node, ast.Name):
         found: list[tuple[str, int, str]] = []
         found.extend(unit.dict_key_origins.get((enclosing, node.id), []))
@@ -2903,8 +2911,13 @@ def _dict_key_origins(
         )
         if assigned is not None:
             found.extend(_dict_key_origins(assigned, unit, enclosing, depth + 1))
+        if not found:
+            found.extend(_record_fields_for_name(node.id, unit, enclosing))
         return _dedupe_origins(found)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        record = _record_fields_for_name(node.func.id, unit, enclosing)
+        if record:
+            return record
         qual = _helper_qual(unit, enclosing, node.func.id)
         if qual is None:
             return []
@@ -2915,6 +2928,145 @@ def _dict_key_origins(
                 found.extend(unit.dict_key_origins.get((qual, returned.id), []))
         return _dedupe_origins(found)
     return []
+
+
+def _record_field_origins(
+    node: ast.AST, unit: ModUnit, enclosing: str, depth: int = 0
+) -> list[tuple[str, int, str]]:
+    """Fields of a local NamedTuple / dataclass / TypedDict fed through a splat.
+
+    Handles ``obj._asdict()``, ``asdict(obj)``, ``obj.__dict__``, and the
+    instance / constructor expressions those forms wrap.
+    """
+    if depth > 4:
+        return []
+    if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+        return _record_field_origins(node.value, unit, enclosing, depth + 1)
+    if isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "_asdict":
+            return _record_field_origins(func.value, unit, enclosing, depth + 1)
+        if _is_asdict_call(func) and node.args:
+            return _record_field_origins(node.args[0], unit, enclosing, depth + 1)
+        if isinstance(func, ast.Name):
+            return _record_fields_for_name(func.id, unit, enclosing)
+        if isinstance(func, ast.Attribute):
+            return _record_fields_for_name(func.attr, unit, enclosing)
+    if isinstance(node, ast.Name):
+        found = _record_fields_for_name(node.id, unit, enclosing)
+        if found:
+            return found
+        assigned = unit.assigns.get((enclosing, node.id)) or unit.assigns.get(
+            ("<module>", node.id)
+        )
+        if assigned is not None:
+            return _record_field_origins(assigned, unit, enclosing, depth + 1)
+    return []
+
+
+def _is_asdict_call(func: ast.AST) -> bool:
+    if isinstance(func, ast.Name):
+        return func.id == "asdict"
+    return isinstance(func, ast.Attribute) and func.attr == "asdict"
+
+
+def _record_fields_for_name(
+    name: str, unit: ModUnit, enclosing: str
+) -> list[tuple[str, int, str]]:
+    """AnnAssign fields of a local record class bound or annotated as ``name``."""
+    defn = _record_def(unit, enclosing, name)
+    if defn is None:
+        return []
+    return _class_record_fields(defn)
+
+
+def _record_def(unit: ModUnit, enclosing: str, name: str) -> Def | None:
+    """A same-module NamedTuple / dataclass / TypedDict for ``name``, if any."""
+    for key in ((enclosing, name), ("<module>", name)):
+        annotation = unit.annotations.get(key)
+        if annotation is not None:
+            found = _record_def_from_annotation(annotation, unit)
+            if found is not None:
+                return found
+    for key in ((enclosing, name), ("<module>", name)):
+        assigned = unit.assigns.get(key)
+        if isinstance(assigned, ast.Call):
+            found = _record_def_from_call(assigned, unit)
+            if found is not None:
+                return found
+    defn = unit.defs.get(name)
+    if defn is not None and defn.kind == "class" and _is_record_class(defn):
+        return defn
+    nested = _local_def(unit, enclosing, name)
+    if nested is not None:
+        defn = unit.defs.get(nested)
+        if defn is not None and defn.kind == "class" and _is_record_class(defn):
+            return defn
+    return None
+
+
+def _record_def_from_call(node: ast.Call, unit: ModUnit) -> Def | None:
+    if isinstance(node.func, ast.Name):
+        defn = unit.defs.get(node.func.id)
+        if defn is not None and defn.kind == "class" and _is_record_class(defn):
+            return defn
+    if isinstance(node.func, ast.Attribute):
+        defn = unit.defs.get(node.func.attr)
+        if defn is not None and defn.kind == "class" and _is_record_class(defn):
+            return defn
+    return None
+
+
+def _record_def_from_annotation(annotation: ast.AST, unit: ModUnit) -> Def | None:
+    if isinstance(annotation, ast.Name):
+        defn = unit.defs.get(annotation.id)
+        if defn is not None and defn.kind == "class" and _is_record_class(defn):
+            return defn
+    if isinstance(annotation, ast.Attribute):
+        defn = unit.defs.get(annotation.attr)
+        if defn is not None and defn.kind == "class" and _is_record_class(defn):
+            return defn
+    return None
+
+
+def _is_record_class(defn: Def) -> bool:
+    node = defn.node
+    if not isinstance(node, ast.ClassDef):
+        return False
+    for base in node.bases:
+        if _simple_name(base) in {"NamedTuple", "TypedDict"}:
+            return True
+    for decorator in node.decorator_list:
+        if _simple_name(decorator) == "dataclass":
+            return True
+    return False
+
+
+def _simple_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Call):
+        return _simple_name(node.func)
+    return ""
+
+
+def _class_record_fields(defn: Def) -> list[tuple[str, int, str]]:
+    node = defn.node
+    if not isinstance(node, ast.ClassDef):
+        return []
+    class_name = defn.qualname.rsplit(".", 1)[-1]
+    found: list[tuple[str, int, str]] = []
+    for stmt in node.body:
+        if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+            continue
+        name = stmt.target.id
+        if name.startswith("_"):
+            continue
+        lineno = getattr(stmt, "lineno", 0) or 0
+        found.append((name, lineno, f"{class_name}.{name}"))
+    return found
 
 
 def _helper_qual(unit: ModUnit, enclosing: str, name: str) -> str | None:
