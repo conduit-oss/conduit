@@ -733,6 +733,156 @@ def test_empty_module_statement_rewrite_deletes_it(tmp_path: Path):
     assert patched == "import os\n\nX = os.sep\n"
 
 
+def _settings_moved_payload(*, path: str, line: int) -> dict:
+    """acmesdk 2.0 moved Settings to acmesdk.config (removed from acmesdk top-level)."""
+    return {
+        "dependency": "acmesdk",
+        "impacts": [
+            {
+                "dependency": "acmesdk",
+                "from_version": "1.0",
+                "to_version": "2.0",
+                "change": "Settings moved to acmesdk.config.Settings",
+                "confidence": "high",
+                "source": "wheel",
+                "kind": "removed",
+                "symbol": "acmesdk.Settings",
+                "old": "acmesdk.Settings",
+                "new": "acmesdk.config.Settings",
+                "sites": [
+                    {
+                        "path": path,
+                        "line": line,
+                        "expr": "Settings",
+                        "confidence": "high",
+                        "via_wrapper": False,
+                    }
+                ],
+            }
+        ],
+        "deprecations": [],
+        "diffed": ["acmesdk"],
+        "notes": [],
+    }
+
+
+def test_class_body_annotation_site_gets_context_not_no_enclosing(tmp_path: Path):
+    """Class-body annotation/default sites must get a rewrite span, not ContextError."""
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "app.py").write_text(
+        textwrap.dedent(
+            """\
+            from acmesdk import Settings
+
+            class App:
+                cfg: Settings
+                timeout: int = 3
+
+            def make(client):
+                return client.old_call(1)
+            """
+        ),
+        encoding="utf-8",
+    )
+    # Annotation inside class App.
+    site = sites_from_payload(_settings_moved_payload(path="app.py", line=4))[0]
+    pack = build_context_pack(root, site)
+    assert pack.function_name == ""
+    assert "cfg: Settings" in pack.function_source
+    assert pack.function_start_line == 4
+    assert pack.function_end_line == 4
+
+    reply = json.dumps(
+        {
+            "function_source": "cfg: Settings\n",
+            "new_imports": ["from acmesdk.config import Settings"],
+        }
+    )
+
+    def cleared(_root: Path, _site, patched: str) -> bool:
+        return "from acmesdk.config import Settings" in patched
+
+    client = FakeModelClient(responses=[reply, "import Settings from acmesdk.config"])
+    report = apply_sites(
+        [site],
+        ApplyConfig(
+            root=root,
+            settings=_settings(),
+            write=True,
+            client=client,
+            site_cleared=cleared,
+        ),
+    )
+    result = report.results[0]
+    assert result.status in {
+        SiteStatus.FIXED_VERIFIED,
+        SiteStatus.FIXED_UNVERIFIED,
+        SiteStatus.NEEDS_HUMAN,
+    }
+    # Never the class-body context gap — only a model/verify reason if needs-human.
+    assert "no enclosing function" not in (result.error or "")
+    if result.status != SiteStatus.NEEDS_HUMAN:
+        text = (root / "app.py").read_text(encoding="utf-8")
+        assert "from acmesdk.config import Settings" in text
+
+
+def test_function_body_site_still_uses_function_span(tmp_path: Path):
+    """A site inside a def must keep the function span after class-body support."""
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "app.py").write_text(
+        textwrap.dedent(
+            """\
+            from acmesdk import Settings
+
+            class App:
+                cfg: Settings
+
+            def build(settings: Settings):
+                return settings
+            """
+        ),
+        encoding="utf-8",
+    )
+    site = sites_from_payload(_settings_moved_payload(path="app.py", line=6))[0]
+    pack = build_context_pack(root, site)
+    assert pack.function_name == "build"
+    assert pack.function_source.startswith("def build")
+    assert "return settings" in pack.function_source
+
+
+def test_module_level_settings_import_still_rewritable(tmp_path: Path):
+    """Top-level ``from acmesdk import Settings`` remains a module-statement span."""
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "app.py").write_text(
+        textwrap.dedent(
+            """\
+            from acmesdk import Settings
+
+            class App:
+                cfg: Settings
+            """
+        ),
+        encoding="utf-8",
+    )
+    site = sites_from_payload(_settings_moved_payload(path="app.py", line=1))[0]
+    pack = build_context_pack(root, site)
+    assert pack.function_name == ""
+    assert pack.function_source.strip() == "from acmesdk import Settings"
+    edit = json.dumps(
+        {
+            "function_source": "from acmesdk.config import Settings\n",
+            "new_imports": [],
+        }
+    )
+    patched, _diff = splice_edit(pack, parse_model_edit(edit))
+    assert "from acmesdk.config import Settings" in patched
+    assert "from acmesdk import Settings" not in patched
+    assert "class App:" in patched
+
+
 def _sent(client: FakeModelClient, call: int) -> str:
     """Text of the last turn the fake client received on the given call."""
     return client.calls[call]["turns"][-1].content
