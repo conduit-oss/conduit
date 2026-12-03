@@ -83,6 +83,7 @@ def pick_candidates(
     added_params: dict[str, tuple[str, ...]] | None = None,
     old_params: Iterable[str] | None = None,
     call_kwargs: Iterable[str] | None = None,
+    hint_names: Iterable[str] | None = None,
     limit: int = MAX_CANDIDATES,
 ) -> list[dict[str, object]]:
     """Return up to ``limit`` ``{symbol, signature, async}`` replacement rows.
@@ -91,6 +92,9 @@ def pick_candidates(
     tokens (package-root tokens that dominate the added set are down-weighted),
     and parameter overlap with the removed signature / call-site kwargs.
     ``async`` is true when the signature was built from ``async def``.
+
+    ``hint_names`` are public surface names grounded in a raise-only stub's
+    message; matching added signatures (and their members) rank first.
     """
     want = symbol_tokens(removed_symbol)
     params_map = added_params or {}
@@ -101,7 +105,10 @@ def pick_candidates(
     }
     if not added_signatures:
         return []
-    if not want and not wanted_params:
+
+    hinted = stub_hint_candidates(hint_names or (), added_signatures, limit=limit)
+    hinted_symbols = {row["symbol"] for row in hinted}
+    if not want and not wanted_params and not hinted:
         return []
 
     tokenized = {name: symbol_tokens(name) for name in added_signatures}
@@ -115,6 +122,8 @@ def pick_candidates(
     removed_leaf = _fold_plural(leaf_name(removed_symbol).lower())
     scored: list[tuple[tuple[int, ...], str, str]] = []
     for name, signature in added_signatures.items():
+        if name in hinted_symbols:
+            continue
         shared = useful_want & tokenized[name] if useful_want else frozenset()
         cand_params = {p for p in params_map.get(name, ()) if p not in _SKIP_PARAMS}
         # Fall back to parsing the signature string when params map is absent.
@@ -140,8 +149,17 @@ def pick_candidates(
         )
         scored.append((score, name, signature))
     scored.sort(key=lambda item: item[0], reverse=True)
-    out: list[dict[str, object]] = []
-    for _score, name, signature in scored[: max(0, limit)]:
+    out: list[dict[str, object]] = [
+        {
+            "symbol": row["symbol"],
+            "signature": row["signature"],
+            "async": _signature_is_async(str(row["signature"])),
+        }
+        for row in hinted
+    ]
+    for _score, name, signature in scored:
+        if len(out) >= max(0, limit):
+            break
         out.append(
             {
                 "symbol": name,
@@ -149,11 +167,87 @@ def pick_candidates(
                 "async": _signature_is_async(signature),
             }
         )
+    return out[: max(0, limit)]
+
+
+def stub_hint_candidates(
+    hint_names: Iterable[str],
+    added_signatures: dict[str, str],
+    *,
+    limit: int = MAX_CANDIDATES,
+) -> list[dict[str, str]]:
+    """Top-ranked candidates whose path mentions a stub-message surface name.
+
+    Includes the hinted type itself and its members (``Hub(token).list_streams``).
+    """
+    leaves = [name.rsplit(".", 1)[-1] for name in hint_names if name]
+    if not leaves or not added_signatures:
+        return []
+    ranked: list[tuple[tuple[int, ...], str, str]] = []
+    for symbol, signature in added_signatures.items():
+        hit_index = _hint_match_index(symbol, leaves)
+        if hit_index is None:
+            continue
+        # Prefer the client/type constructor, then shorter member paths.
+        ctor_first = 0 if _is_hint_constructor(symbol, leaves) else 1
+        member_depth = symbol.count(").")
+        ranked.append(
+            (
+                (hit_index, ctor_first, member_depth, len(symbol)),
+                symbol,
+                signature,
+            )
+        )
+    ranked.sort(key=lambda item: item[0])
+    out: list[dict[str, str]] = []
+    for _score, symbol, signature in ranked[: max(0, limit)]:
+        out.append({"symbol": symbol, "signature": signature[:MAX_SIGNATURE_CHARS]})
     return out
 
 
 def _signature_is_async(signature: str) -> bool:
     return signature.lstrip().startswith("async ")
+
+
+def _hint_match_index(symbol: str, leaves: list[str]) -> int | None:
+    for index, leaf in enumerate(leaves):
+        if _symbol_mentions_leaf(symbol, leaf):
+            return index
+    return None
+
+
+def _symbol_mentions_leaf(symbol: str, leaf: str) -> bool:
+    if not leaf:
+        return False
+    if f".{leaf}." in symbol or f".{leaf}(" in symbol:
+        return True
+    if symbol == leaf or symbol.startswith(f"{leaf}(") or symbol.startswith(f"{leaf}."):
+        return True
+    head = symbol.split("(", 1)[0]
+    return leaf in head.split(".")
+
+
+def _is_hint_constructor(symbol: str, leaves: list[str]) -> bool:
+    """True for ``pkg.Hub(...)`` with no attribute after the call."""
+    for leaf in leaves:
+        token = f"{leaf}("
+        start = 0
+        while True:
+            idx = symbol.find(token, start)
+            if idx == -1:
+                break
+            if idx > 0 and (symbol[idx - 1].isalnum() or symbol[idx - 1] == "_"):
+                start = idx + 1
+                continue
+            close = symbol.find(")", idx + len(token) - 1)
+            if close == -1:
+                return False
+            return symbol[close + 1 :] == ""
+        # Bare class qualname without a call still counts as the type itself.
+        head = symbol.split("(", 1)[0]
+        if head == leaf or head.endswith("." + leaf):
+            return True
+    return False
 
 
 def _params_from_signature(signature: str) -> set[str]:

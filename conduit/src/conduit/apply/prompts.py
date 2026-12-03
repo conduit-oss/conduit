@@ -39,6 +39,9 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "  Create one module-level instance (e.g. _client = Owner(...)) and patch or\n"
         "  alias through it (_client.attr.method = ...). Never leave the removed name\n"
         "  in place; if that rewrite is not possible, the site needs a human.\n"
+        "- When a removed module-level function is replaced by a client class (candidates\n"
+        "  like Class(...) / Class(...).method from a raise-stub hint), construct one\n"
+        "  instance in the enclosing scope and reuse it for related calls in that scope.\n"
     )
     if is_import_span(pack.full_source, pack.function_start_line, pack.function_end_line):
         system += (
