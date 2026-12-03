@@ -1334,3 +1334,164 @@ def test_monkeypatch_via_module_level_instance_clears_impact(tmp_path: Path):
     assert not any(
         "Widget" in (item.symbol or "") for item in impacts
     ), [(item.symbol, [(s.line, s.expr) for s in item.sites]) for item in impacts]
+
+
+def _acmekit_invoice_upcoming_migration(tmp_path: Path) -> tuple[Path, Path]:
+    """1.0 Invoice.upcoming → 2.0 Invoice.create_preview plus events noise."""
+    old_root = tmp_path / "acmekit-invoice-old"
+    new_root = tmp_path / "acmekit-invoice-new"
+    _write(old_root, "acmekit/__init__.py", "from .invoice import Invoice\n")
+    _write(
+        old_root,
+        "acmekit/invoice.py",
+        "class Invoice:\n"
+        "    @classmethod\n"
+        "    def upcoming(cls, *, customer, subscription=None):\n"
+        "        return {}\n"
+        "    @classmethod\n"
+        "    def list(cls, *, customer=None, status=None):\n"
+        "        return []\n"
+        "    @classmethod\n"
+        "    def retrieve(cls, id):\n"
+        "        return {}\n",
+    )
+    _write(
+        new_root,
+        "acmekit/__init__.py",
+        "from .invoice import Invoice\n"
+        "from . import events\n"
+        "from .other import Other\n",
+    )
+    _write(
+        new_root,
+        "acmekit/invoice.py",
+        "class Invoice:\n"
+        "    @classmethod\n"
+        "    def create_preview(cls, *, customer, subscription=None):\n"
+        "        return {}\n"
+        "    @classmethod\n"
+        "    def list(cls, *, customer=None, status=None):\n"
+        "        return []\n"
+        "    @classmethod\n"
+        "    def retrieve(cls, id):\n"
+        "        return {}\n",
+    )
+    _write(
+        new_root,
+        "acmekit/events.py",
+        "class InvoiceNoticeEvent:\n"
+        "    def update(self):\n"
+        "        return self\n"
+        "    def to_dict(self):\n"
+        "        return {}\n",
+    )
+    # Leaf-matched outsider that outranks create_preview without same-owner boost.
+    _write(
+        new_root,
+        "acmekit/other.py",
+        "class Other:\n"
+        "    @classmethod\n"
+        "    def upcoming(cls, *, customer, subscription=None):\n"
+        "        return {}\n",
+    )
+    return old_root, new_root
+
+
+def test_acmekit_invoice_upcoming_ranks_same_owner_create_preview_first(tmp_path: Path):
+    """Removed Invoice.upcoming prefers Invoice.create_preview over events / Other."""
+    old_root, new_root = _acmekit_invoice_upcoming_migration(tmp_path)
+    diff = diff_wheels(old_root, new_root)
+    removed = "acmekit.Invoice.upcoming"
+    assert any(
+        item.kind == "removed" and item.symbol == removed for item in diff
+    )
+    assert "acmekit.Invoice.create_preview" in diff.added_signatures
+    assert any(
+        "InvoiceNoticeEvent" in name and name.endswith("update")
+        for name in diff.added_signatures
+    )
+    cands = pick_candidates(
+        removed,
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get(removed),
+        call_kwargs=("customer",),
+    )
+    assert cands
+    symbols = [row["symbol"] for row in cands]
+    assert symbols[0] == "acmekit.Invoice.create_preview", symbols
+    # Event / webhook-style paths must not outrank the same-owner replacement.
+    assert not symbols[0].startswith("acmekit.events."), symbols
+
+
+def test_acmekit_removed_class_method_ranking_unchanged(tmp_path: Path):
+    """When the whole owner class is gone, ranking falls back to leaf/params."""
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "new"
+    _write_pkg(
+        old_root,
+        "acmekit",
+        "class Legacy:\n"
+        "    @classmethod\n"
+        "    def fetch(cls, *, id, timeout=None):\n"
+        "        return id\n",
+    )
+    _write_pkg(
+        new_root,
+        "acmekit",
+        "class Client:\n"
+        "    def retrieve(self, *, id, timeout=None):\n"
+        "        return id\n"
+        "\n"
+        "class FetchConfig:\n"
+        "    pass\n",
+    )
+    diff = diff_wheels(old_root, new_root)
+    removed = "acmekit.Legacy.fetch"
+    cands = pick_candidates(
+        removed,
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get(removed) or ("id", "timeout"),
+        call_kwargs=("id", "timeout"),
+    )
+    assert cands
+    assert cands[0]["symbol"].endswith("Client().retrieve"), [row["symbol"] for row in cands]
+
+
+def test_acmekit_rename_without_same_owner_falls_back(tmp_path: Path):
+    """Class rename with no surviving owner keeps param/leaf ranking."""
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "new"
+    _write_pkg(
+        old_root,
+        "acmesdk",
+        "class Helper:\n"
+        "    @classmethod\n"
+        "    def build(cls, *, name: str):\n"
+        "        return name\n",
+    )
+    _write_pkg(
+        new_root,
+        "acmesdk",
+        "class Factory:\n"
+        "    @classmethod\n"
+        "    def build(cls, *, name: str):\n"
+        "        return name\n"
+        "\n"
+        "class BuildConfig:\n"
+        "    def setup(self):\n"
+        "        return {}\n",
+    )
+    diff = diff_wheels(old_root, new_root)
+    cands = pick_candidates(
+        "acmesdk.Helper.build",
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=("name",),
+        call_kwargs=("name",),
+    )
+    assert cands
+    symbols = [row["symbol"] for row in cands]
+    assert symbols[0].endswith("Factory.build"), symbols
+    assert not any("Factory().build" in name for name in symbols), symbols

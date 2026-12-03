@@ -1,10 +1,10 @@
 """Replacement candidates for removed symbols, derived from a wheel pair.
 
 Candidates are public callables that appear only in the newer wheel. Ranking
-uses shared name tokens, leaf-name match, real parameters vs empty class
-signatures, and overlap with the removed symbol's parameters / call-site
-kwargs. Prefer public package paths over private modules, and demote beta /
-types-helper noise. No vendor tables.
+uses same-owner novelty, shared name tokens, leaf-name match, real parameters
+vs empty class signatures, and overlap with the removed symbol's parameters /
+call-site kwargs. Prefer public package paths over private modules, and demote
+beta / types-helper / event-namespace noise. No vendor tables.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ _PREVIEW_SEGMENTS = frozenset({"beta", "experimental", "realtime", "preview"})
 _TYPE_HELPERS = frozenset(
     {"construct", "model_construct", "to_json", "to_dict", "model_dump", "model_dump_json", "copy"}
 )
+_NOISE_NAMESPACES = frozenset({"events", "webhooks", "testing", "mocks"})
 
 
 def _fold_plural(token: str) -> set[str]:
@@ -145,6 +146,31 @@ def _class_member_key(symbol: str) -> tuple[str, str]:
     return (owner, leaf)
 
 
+def _owner_path(symbol: str) -> str:
+    """Qualname owner: everything before the last segment, ignoring ``()``."""
+    if "." not in symbol:
+        return ""
+    parent = symbol.rsplit(".", 1)[0]
+    return ".".join(_segment_base(part) for part in parent.split(".")).lower()
+
+
+def _same_owner_boost(candidate: str, removed_symbol: str) -> int:
+    """1 when a new member shares the removed symbol's owner path."""
+    removed_owner = _owner_path(removed_symbol)
+    if not removed_owner:
+        return 0
+    return 1 if _owner_path(candidate) == removed_owner else 0
+
+
+def _noise_namespace_penalty(symbol: str, removed_symbol: str) -> int:
+    """Demote events/webhooks/testing/mocks unless the removal lives there."""
+    removed_parts = {_segment_base(part).lower() for part in removed_symbol.split(".")}
+    if removed_parts & _NOISE_NAMESPACES:
+        return 0
+    parts = {_segment_base(part).lower() for part in symbol.split(".")}
+    return 1 if parts & _NOISE_NAMESPACES else 0
+
+
 def format_symbol_signature(sym: Symbol, *, display: str | None = None) -> str:
     """Render ``name(params)``. ``display`` overrides the qualname (instance paths).
 
@@ -178,14 +204,16 @@ def pick_candidates(
 ) -> list[dict[str, object]]:
     """Return up to ``limit`` ``{symbol, signature, async}`` replacement rows.
 
-    Prefer callables with real parameters, leaf-name matches, shared path
-    tokens (package-root tokens that dominate the added set are down-weighted),
-    and parameter overlap with the removed signature / call-site kwargs.
-    ``async`` is true when the signature was built from ``async def``.
+    Prefer new members on the same owner, then callables with real parameters,
+    leaf-name matches, shared path tokens (package-root tokens that dominate
+    the added set are down-weighted), and parameter overlap with the removed
+    signature / call-site kwargs. ``async`` is true when the signature was
+    built from ``async def``.
 
     ``hint_names`` are public surface names grounded in a raise-only stub's
     message; matching added signatures (and their members) rank first.
-    Public package paths beat private modules; beta/types helpers are demoted.
+    Public package paths beat private modules; beta/types helpers and
+    event/webhook/test namespaces are demoted.
     """
     want = symbol_tokens(removed_symbol)
     params_map = added_params or {}
@@ -238,7 +266,9 @@ def pick_candidates(
         if not cand_params:
             cand_params = _params_from_signature(signature)
         param_overlap = len(wanted_params & cand_params) if wanted_params else 0
-        if not shared and param_overlap == 0:
+        same_owner = _same_owner_boost(name, removed_symbol)
+        # Keep same-owner additions even when rare-token overlap is empty.
+        if not shared and param_overlap == 0 and not same_owner:
             continue
         leaf_match, async_boost = _leaf_match_score(name, removed_symbol)
         n_params = len(cand_params)
@@ -246,13 +276,16 @@ def pick_candidates(
         # Demote empty class/TypedDict-style signatures.
         empty_sig = 1 if n_params == 0 else 0
         is_public = 0 if path_has_private_segment(name) else 1
+        # Same-owner new members outrank leaf matches; kwargs stay secondary.
         score = (
+            same_owner,
             param_overlap,
             leaf_match,
             async_boost,
             is_public,
             -_preview_penalty(name),
             -_types_helper_penalty(name, removed_leaf),
+            -_noise_namespace_penalty(name, removed_symbol),
             has_params,
             len(shared),
             sum(len(token) for token in shared),
