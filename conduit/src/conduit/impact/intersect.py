@@ -340,12 +340,13 @@ def _method_match(
                 return "exact"
     if (
         change.kind == "removed"
-        and symbol.rsplit(".", 1)[-1][:1].isupper()
         and any(candidate.startswith(symbol + ".") for candidate in candidates)
         and not any(peer.symbol in candidates for peer in peers)
     ):
-        # A call on a removed class whose method the old release never defined
-        # statically (generated at runtime, e.g. ``get_async``) breaks with it.
+        # Attribute / method use through a removed name: a class
+        # (``Removed.method``), module-level value (``pkg.util.logger.setLevel``),
+        # or gone submodule (``pkg.util.log_info``). More specific peer removals
+        # that exactly equal the call still win via the check above.
         return "pair"
     if not allow_surviving and _still_exported(sdk_method, surviving or set()):
         return None

@@ -218,3 +218,188 @@ def test_surviving_submodule_is_not_removed():
     assert "acmekit.error.RateLimitError" in removed
     assert "acmekit.keep" not in removed
     assert "acmekit.keep.Keeper" not in removed
+
+
+def test_removed_util_attrs_flag_attribute_chains(tmp_path: Path):
+    """``import acmekit`` then ``acmekit.util.logger`` / ``log_info`` are sites."""
+    root = _acmekit_app(
+        tmp_path,
+        """
+        import acmekit
+        import logging
+
+        def quiet():
+            acmekit.util.logger.setLevel(logging.WARNING)
+            acmekit.util.log_info("x")
+        """,
+    )
+    result = CliRunner().invoke(
+        app,
+        [
+            "impact",
+            "--path",
+            str(root),
+            "--dep",
+            "acmekit",
+            "--fixtures",
+            str(ACME_FIXTURES),
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    payload = json.loads(result.stdout)
+    by_symbol = {
+        item["symbol"]: item
+        for item in payload["impacts"]
+        if item["kind"] == "removed" and item["symbol"] in {
+            "acmekit.util.logger",
+            "acmekit.util.log_info",
+        }
+    }
+    assert set(by_symbol) == {"acmekit.util.logger", "acmekit.util.log_info"}, payload["impacts"]
+    logger_sites = {(s["path"], s["line"]) for s in by_symbol["acmekit.util.logger"]["sites"]}
+    info_sites = {(s["path"], s["line"]) for s in by_symbol["acmekit.util.log_info"]["sites"]}
+    assert ("app.py", 5) in logger_sites, by_symbol["acmekit.util.logger"]
+    assert ("app.py", 6) in info_sites, by_symbol["acmekit.util.log_info"]
+    # Gone submodule attr with no same-leaf replacement: do not guess a path.
+    assert by_symbol["acmekit.util.logger"]["candidates"] == []
+    assert by_symbol["acmekit.util.log_info"]["candidates"] == []
+    assert "no replacement" in by_symbol["acmekit.util.logger"]["change"].lower() or (
+        "stdlib" in by_symbol["acmekit.util.logger"]["change"].lower()
+    )
+
+
+def test_import_acmekit_util_is_an_impact(tmp_path: Path):
+    """``import acmekit.util`` alone sites the removed submodule."""
+    root = _acmekit_app(tmp_path, "import acmekit.util\n")
+    result = CliRunner().invoke(
+        app,
+        [
+            "impact",
+            "--path",
+            str(root),
+            "--dep",
+            "acmekit",
+            "--fixtures",
+            str(ACME_FIXTURES),
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    payload = json.loads(result.stdout)
+    assert any(
+        item["symbol"] == "acmekit.util" and item["kind"] == "removed"
+        for item in payload["impacts"]
+    ), payload
+
+
+def test_surviving_util_names_are_not_removed(tmp_path: Path):
+    """A submodule that still exists with the same names is not a removal."""
+    import zipfile
+
+    from conduit.impact.api import diff_wheels
+
+    fixtures = tmp_path / "fx"
+    wheels = fixtures / "wheels"
+    wheels.mkdir(parents=True)
+    util_body = (
+        "import logging\n"
+        "logger = logging.getLogger('acmekit')\n"
+        "def log_info(msg):\n"
+        "    logger.info(msg)\n"
+    )
+    _write_acmekit_wheel(
+        wheels / "acmekit-1.0.0-py3-none-any.whl",
+        "1.0.0",
+        {
+            "acmekit/__init__.py": "",
+            "acmekit/util.py": util_body,
+        },
+    )
+    _write_acmekit_wheel(
+        wheels / "acmekit-2.0.0-py3-none-any.whl",
+        "2.0.0",
+        {
+            "acmekit/__init__.py": "",
+            "acmekit/util.py": util_body,
+        },
+    )
+    changes = diff_wheels(
+        wheels / "acmekit-1.0.0-py3-none-any.whl",
+        wheels / "acmekit-2.0.0-py3-none-any.whl",
+    )
+    removed = {item.symbol for item in changes if item.kind == "removed"}
+    assert "acmekit.util" not in removed
+    assert "acmekit.util.logger" not in removed
+    assert "acmekit.util.log_info" not in removed
+
+
+def test_moved_util_submodule_is_a_move_not_removal(tmp_path: Path):
+    """``acmekit.util`` relocated to ``acmekit.core.util`` is a move, not removed."""
+    from conduit.impact.api import diff_wheels
+
+    fixtures = tmp_path / "fx"
+    wheels = fixtures / "wheels"
+    wheels.mkdir(parents=True)
+    util_body = (
+        "import logging\n"
+        "logger = logging.getLogger('acmekit')\n"
+        "def log_info(msg):\n"
+        "    logger.info(msg)\n"
+    )
+    _write_acmekit_wheel(
+        wheels / "acmekit-1.0.0-py3-none-any.whl",
+        "1.0.0",
+        {
+            "acmekit/__init__.py": "",
+            "acmekit/util.py": util_body,
+        },
+    )
+    _write_acmekit_wheel(
+        wheels / "acmekit-2.0.0-py3-none-any.whl",
+        "2.0.0",
+        {
+            "acmekit/__init__.py": "",
+            "acmekit/core/__init__.py": "",
+            "acmekit/core/util.py": util_body,
+        },
+    )
+    changes = diff_wheels(
+        wheels / "acmekit-1.0.0-py3-none-any.whl",
+        wheels / "acmekit-2.0.0-py3-none-any.whl",
+    )
+    removed = {
+        item.symbol
+        for item in changes
+        if item.kind == "removed" and not (item.new or "").strip()
+    }
+    assert "acmekit.util" not in removed
+    assert "acmekit.util.logger" not in removed
+    assert "acmekit.util.log_info" not in removed
+    moved = {
+        item.symbol: item.new
+        for item in changes
+        if (item.new or "").strip()
+        and item.symbol
+        in {"acmekit.util", "acmekit.util.logger", "acmekit.util.log_info"}
+    }
+    assert moved["acmekit.util"] == "acmekit.core.util"
+    assert moved["acmekit.util.logger"] == "acmekit.core.util.logger"
+    assert moved["acmekit.util.log_info"] == "acmekit.core.util.log_info"
+
+
+def _write_acmekit_wheel(path: Path, version: str, files: dict[str, str]) -> None:
+    import zipfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(
+            f"acmekit-{version}.dist-info/METADATA",
+            f"Metadata-Version: 2.1\nName: acmekit\nVersion: {version}\n",
+        )
+        archive.writestr(
+            f"acmekit-{version}.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: conduit-fixtures\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        for name, text in files.items():
+            archive.writestr(name, text)

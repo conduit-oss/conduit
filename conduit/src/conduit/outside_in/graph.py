@@ -3313,6 +3313,21 @@ class _RefScan(ast.NodeVisitor):
         if name == "isinstance" and len(node.args) >= 2:
             for expr in _atomic_exprs(node.args[1]):
                 self._record(expr, force=True)
+        # ``pkg.util.logger.setLevel(...)`` is a call on the method; also
+        # surface the package-rooted receiver ``pkg.util.logger`` so a removed
+        # module-level name matches when only ``import pkg`` is present.
+        if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Attribute):
+            receiver = node.func.value
+            if _rooted_on_package(receiver, self.resolver, self.unit, self.enclosing):
+                binding = self.resolver._resolve_expr(
+                    receiver, self.unit, self.enclosing, set()
+                )
+                if (
+                    binding.kind in {"external_attr", "external_module"}
+                    and binding.target
+                    and binding.target.count(".") >= 1
+                ):
+                    self._symbols.append((receiver, binding, self.enclosing))
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
