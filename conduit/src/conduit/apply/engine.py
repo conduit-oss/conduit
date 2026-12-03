@@ -1100,8 +1100,10 @@ def _names_removed_class(site: ImpactSite) -> bool:
 
 def _one_per_function(root: Path, sites: list[ImpactSite]) -> tuple[dict[int, str], dict[int, str]]:
     """The rewrite replaces a whole function and the recheck covers its span,
-    so one site per enclosing function is enough; the rest point at it."""
-    first: dict[tuple[str, int], ImpactSite] = {}
+    so one site per enclosing function *and removed symbol* is enough; the
+    rest of that same symbol point at it. Different symbols in the same
+    function must not collapse — the lead's recheck only verifies its own."""
+    first: dict[tuple[str, int, str], ImpactSite] = {}
     covered: dict[int, str] = {}
     texts: dict[int, str] = {}
     for site in sites:
@@ -1115,7 +1117,7 @@ def _one_per_function(root: Path, sites: list[ImpactSite]) -> tuple[dict[int, st
             span = enclosing_function("\n".join(lines), site.line)
         except ContextError:
             span = None
-        key = (site.path, span[2] if span else -site.line)
+        key = (site.path, span[2] if span else -site.line, site.symbol or site.change)
         lead = first.setdefault(key, site)
         if lead is not site:
             covered[id(site)] = f"same function as {lead.path}:{lead.line}; covered by that rewrite and its recheck"
