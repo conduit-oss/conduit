@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from conduit.deps.manifests import read_installed
+from conduit.deps.manifests import read_installed, read_text_lenient
 from conduit.feeds.versions import is_newer, parse_version
 from conduit.impact.api import diff_wheels, public_identifiers
 from conduit.impact.service_model import diff_service_models
@@ -456,10 +456,7 @@ def _changes_for(
                 not wheels and (not recorded_from or from_version == recorded_from)
             )
             if version_ok:
-                try:
-                    text = changelog.read_text(encoding="utf-8")
-                except OSError:
-                    text = ""
+                text = read_text_lenient(changelog) or ""
                 if text:
                     noted = [
                         item
@@ -645,10 +642,7 @@ def _rest_changes(
     changes: list[ApiChange] = []
     changelog = _artifact(fixtures, entry.get("changelog"))
     if changelog is not None:
-        try:
-            text = changelog.read_text(encoding="utf-8")
-        except OSError:
-            text = ""
+        text = read_text_lenient(changelog) or ""
         if text:
             changes.extend(
                 item
