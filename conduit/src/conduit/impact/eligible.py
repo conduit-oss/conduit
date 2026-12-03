@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 from pathlib import Path
 
+from conduit.deps.manifests import read_text_lenient
 from conduit.outside_in.distributions import import_roots_for, is_stdlib_module
 from conduit.outside_in.specs import evidence_spec, normalize_dist
 
@@ -72,9 +73,8 @@ def _project_distribution_names(root: Path) -> set[str]:
     path = root / "pyproject.toml"
     if not path.is_file():
         return set()
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
+    text = read_text_lenient(path)
+    if text is None:
         return set()
     loads = _toml_loads()
     if loads is None:

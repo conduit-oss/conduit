@@ -11,7 +11,7 @@ import json
 import re
 from pathlib import Path
 
-from conduit.deps.manifests import iter_pip_manifests
+from conduit.deps.manifests import iter_pip_manifests, read_text_lenient
 
 _NAME = r"[A-Za-z0-9_.\-]+"
 
@@ -263,9 +263,8 @@ def _declared_specs(root: Path, package: str) -> tuple[str, list[str]]:
     ranges: list[str] = []
     root = root.resolve()
     for req in iter_pip_manifests(root, scope="main"):
-        try:
-            text = req.read_text(encoding="utf-8")
-        except OSError:
+        text = read_text_lenient(req)
+        if text is None:
             continue
         for line in text.splitlines():
             spec = _spec_from_requirement_line(line, package)
@@ -277,10 +276,7 @@ def _declared_specs(root: Path, package: str) -> tuple[str, list[str]]:
                 ranges.append(spec)
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
-        try:
-            text = pyproject.read_text(encoding="utf-8")
-        except OSError:
-            text = ""
+        text = read_text_lenient(pyproject) or ""
         for spec in _pyproject_specs(text, package):
             if _is_exact(spec) and not exact:
                 exact = _exact_version(spec)
@@ -358,8 +354,11 @@ def _toml_lock_version(path: Path, package: str) -> str:
         import tomlkit
     except ImportError:
         return ""
+    text = read_text_lenient(path)
+    if text is None:
+        return ""
     try:
-        doc = tomlkit.parse(path.read_text(encoding="utf-8"))
+        doc = tomlkit.parse(text)
     except Exception:
         return ""
     wanted = package.lower().replace("_", "-")
@@ -377,9 +376,12 @@ def _toml_lock_version(path: Path, package: str) -> str:
 
 
 def _pipfile_lock_version(path: Path, package: str) -> str:
+    text = read_text_lenient(path)
+    if text is None:
+        return ""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(text)
+    except json.JSONDecodeError:
         return ""
     wanted = package.lower().replace("_", "-")
     if not isinstance(data, dict):
