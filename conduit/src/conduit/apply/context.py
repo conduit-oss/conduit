@@ -120,6 +120,65 @@ def module_statement(source: str, line: int) -> tuple[str, str, int, int] | None
     return _statement_at(tree.body, line, lines)
 
 
+def class_body_field_span(
+    source: str, line: int
+) -> tuple[int, int, str, str] | None:
+    """Span of a class-body ``AnnAssign`` / ``Assign`` covering ``line``.
+
+    Returns ``(start_line, end_line, field_name, class_name)``. The end line
+    includes a multi-line default and a trailing comment on that last line
+    (both sit inside the statement's ``end_lineno``). Only NamedTuple,
+    dataclass, and TypedDict class bodies qualify.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef) or not _is_record_class(node):
+            continue
+        for stmt in node.body:
+            if not isinstance(stmt, (ast.AnnAssign, ast.Assign)):
+                continue
+            start = stmt.lineno
+            end = getattr(stmt, "end_lineno", None) or start
+            if not (start <= line <= end):
+                continue
+            name = _assigned_name(stmt)
+            if not name:
+                continue
+            return start, end, name, node.name
+    return None
+
+
+def _is_record_class(node: ast.ClassDef) -> bool:
+    for base in node.bases:
+        if _simple_name(base) in {"NamedTuple", "TypedDict"}:
+            return True
+    for decorator in node.decorator_list:
+        if _simple_name(decorator) == "dataclass":
+            return True
+    return False
+
+
+def _simple_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Call):
+        return _simple_name(node.func)
+    return ""
+
+
+def _assigned_name(stmt: ast.stmt) -> str:
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        return stmt.target.id
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+        return stmt.targets[0].id
+    return ""
+
+
 def is_import_span(source: str, start_line: int, end_line: int) -> bool:
     """True when ``start_line``..``end_line`` is exactly one top-level import."""
     try:
