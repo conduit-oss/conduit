@@ -63,6 +63,7 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     }
     old_returns = _return_kinds(old_index)
     new_returns = _return_kinds(new_index)
+    new_owners = _method_owners(new_index)
     new_typed = any(kind in _TYPED_KINDS for kind in _class_kinds(new_index).values())
     changes: list[ApiChange] = []
     for name in sorted(before):
@@ -74,22 +75,25 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
             # A callable that survives only as an import or module value changed
             # kind; that is not a removal (callers may still see a low-severity
             # hit elsewhere when the new binding is not callable).
+            # Inherited methods resolved through a base in the new wheel also
+            # survive: ``new_owners`` maps subclass.method → base.method.
             if name in new_public:
                 continue
-            changes.append(
-                _alias(
-                    ApiChange(
-                        kind="removed",
-                        symbol=name,
-                        old=name,
-                        new="",
-                        detail=f"{_short(name)} removed",
-                        confidence="high",
-                        source="wheel",
-                    ),
-                    aliases,
+            if name not in new_owners:
+                changes.append(
+                    _alias(
+                        ApiChange(
+                            kind="removed",
+                            symbol=name,
+                            old=name,
+                            new="",
+                            detail=f"{_short(name)} removed",
+                            confidence="high",
+                            source="wheel",
+                        ),
+                        aliases,
+                    )
                 )
-            )
         else:
             if other.deprecated and not sym.deprecated:
                 changes.append(
@@ -108,7 +112,12 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
                 )
             changes.extend(_alias(item, aliases) for item in _signature(sym, other))
         shape = _response_shape_changed(
-            name, old_returns, new_returns, other is None, new_typed
+            name,
+            old_returns,
+            new_returns,
+            other is None and name not in new_owners,
+            new_typed,
+            new_owners=new_owners,
         )
         if shape is not None:
             old_kind, new_kind = shape
@@ -1247,22 +1256,44 @@ def _response_shape_changed(
     new_returns: dict[str, str],
     removed: bool,
     new_typed: bool,
+    *,
+    new_owners: dict[str, str] | None = None,
 ) -> tuple[str, str] | None:
     """Container (dict / sequence) then a non-subscriptable attribute object.
 
     ``BaseModel`` stays ``model``; any other attribute-shaped class is ``object``.
+    When the new wheel defines the method only on a base class, ``new_owners``
+    maps the subclass qualname to that defining path.
     """
     old_kind = old_returns.get(name, "")
     if old_kind not in _CONTAINER_KINDS:
         return None
     if removed:
+        # Still exported via a base in the same wheel: treat as a shape change
+        # on the surviving path, not a removal.
+        inherited = _lookup_return_kind(name, new_returns, new_owners or {})
+        if inherited in _TYPED_KINDS:
+            return old_kind, inherited
         if not new_typed:
             return None
         return old_kind, "model"
-    new_kind = new_returns.get(name, "")
+    new_kind = _lookup_return_kind(name, new_returns, new_owners or {})
     if new_kind not in _TYPED_KINDS:
         return None
     return old_kind, new_kind
+
+
+def _lookup_return_kind(
+    name: str,
+    returns: dict[str, str],
+    owners: dict[str, str],
+) -> str:
+    """Return kind for ``name``, following inherited defining paths."""
+    kind = returns.get(name, "")
+    if kind:
+        return kind
+    defining = owners.get(name, "")
+    return returns.get(defining, "") if defining else ""
 
 
 def _response_shape_detail(name: str, old_kind: str, new_kind: str) -> str:
@@ -1950,6 +1981,14 @@ def _return_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
                 changed = True
         if not changed:
             break
+    # Subclass.method that only exists on a base still needs a return kind so
+    # ``Client.generate`` compares against ``BaseClient.generate``.
+    for child_qual, base_qual in _method_owners(mods).items():
+        if kinds.get(child_qual):
+            continue
+        kind = kinds.get(base_qual, "")
+        if kind:
+            kinds[child_qual] = kind
     return {qual: kind for qual, kind in kinds.items() if kind}
 
 
@@ -2067,7 +2106,13 @@ def _expr_kinds(
         return found
     if isinstance(node, ast.IfExp):
         return _expr_kinds(mod, node.body, assigns, classes) | _expr_kinds(mod, node.orelse, assigns, classes)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        # ``X | Y`` union: container when any non-stream member is one.
+        return _union_expr_kinds(mod, _union_members(node), assigns, classes)
     if isinstance(node, ast.Subscript):
+        union_args = _typing_union_args(mod, node)
+        if union_args is not None:
+            return _union_expr_kinds(mod, union_args, assigns, classes)
         # ``list[Row]`` / ``Dict[str, T]``: the container, not only the parameter.
         outer = _expr_kinds(mod, node.value, assigns, classes)
         if outer:
@@ -2087,6 +2132,9 @@ def _expr_kinds(
     if isinstance(node, ast.Attribute):
         return _named_kind(mod, _dotted(mod, node), classes)
     if isinstance(node, ast.Call):
+        dynamic = _dynamic_attr_object_kind(node)
+        if dynamic:
+            return {dynamic}
         found = _expr_kinds(mod, node.func, assigns, classes)
         # ``klass = SomeObject; return klass.construct_from(...)``
         if isinstance(node.func, ast.Attribute):
@@ -2099,9 +2147,119 @@ def _expr_kinds(
             if dotted:
                 found |= _named_kind(mod, dotted, classes)
         return found
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return _expr_kinds(mod, node.left, assigns, classes) | _expr_kinds(mod, node.right, assigns, classes)
     return set()
+
+
+def _typing_union_args(mod: _Mod, node: ast.Subscript) -> list[ast.AST] | None:
+    """Members of ``Union[...]`` / ``Optional[...]``, else None."""
+    head = _annotation_head(mod, node.value)
+    if head == "Optional":
+        return [node.slice]
+    if head != "Union":
+        return None
+    if isinstance(node.slice, ast.Tuple):
+        return list(node.slice.elts)
+    return [node.slice]
+
+
+def _annotation_head(mod: _Mod, node: ast.AST) -> str:
+    dotted = _dotted(mod, node)
+    return dotted.split(".")[-1] if dotted else ""
+
+
+def _union_members(node: ast.AST) -> list[ast.AST]:
+    """Flatten ``A | B | C`` into member nodes."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _union_members(node.left) + _union_members(node.right)
+    return [node]
+
+
+def _union_expr_kinds(
+    mod: _Mod,
+    members: list[ast.AST],
+    assigns: dict[str, list[ast.AST]],
+    classes: dict[str, str],
+) -> set[str]:
+    """Union/Optional kinds: container if any non-stream member is one."""
+    containers: set[str] = set()
+    others: set[str] = set()
+    for member in members:
+        if isinstance(member, ast.Constant) and member.value is None:
+            continue
+        if _is_stream_type(mod, member):
+            continue
+        kinds = _expr_kinds(mod, member, assigns, classes)
+        for kind in kinds:
+            if kind in _CONTAINER_KINDS:
+                containers.add(kind)
+            elif kind in _TYPED_KINDS or kind.startswith("fn:"):
+                others.add(kind)
+    if containers:
+        # Prefer sequence when both a list and a mapping appear.
+        if "list" in containers:
+            return {"list"}
+        return {"dict"}
+    return others
+
+
+def _is_stream_type(mod: _Mod, node: ast.AST) -> bool:
+    """Names that look like streams / iterators / generators."""
+    dotted = _dotted(mod, node)
+    if not dotted and isinstance(node, ast.Subscript):
+        dotted = _dotted(mod, node.value)
+    tail = (dotted or "").split(".")[-1].lower()
+    if not tail:
+        return False
+    return any(
+        token in tail
+        for token in ("stream", "iterator", "generator", "iterable", "asynciter")
+    )
+
+
+def _dynamic_attr_object_kind(node: ast.Call) -> str:
+    """``type(name, bases, {fields})()`` / ``SimpleNamespace(...)`` → object."""
+    # Instantiation of a dynamic class: ``type(...)()``.
+    if isinstance(node.func, ast.Call):
+        built = _type_build_attr_kind(node.func)
+        if built:
+            return built
+    built = _type_build_attr_kind(node)
+    if built:
+        return built
+    return _simple_namespace_kind(node)
+
+
+def _type_build_attr_kind(node: ast.Call) -> str:
+    """``type("Rows", (), {"items": ...})`` with string keys → attribute object."""
+    if not _call_name_is(node.func, "type") or len(node.args) < 3:
+        return ""
+    namespace = node.args[2]
+    if not isinstance(namespace, ast.Dict):
+        return ""
+    keys = [
+        key.value
+        for key in namespace.keys
+        if isinstance(key, ast.Constant) and isinstance(key.value, str)
+    ]
+    if not keys:
+        return ""
+    return "object"
+
+
+def _simple_namespace_kind(node: ast.Call) -> str:
+    if not _call_name_is(node.func, "SimpleNamespace"):
+        return ""
+    if node.keywords:
+        return "object"
+    return ""
+
+
+def _call_name_is(func: ast.AST, name: str) -> bool:
+    if isinstance(func, ast.Name):
+        return func.id == name
+    if isinstance(func, ast.Attribute):
+        return func.attr == name
+    return False
 
 
 def _constructed_return_kind(mod: _Mod, func: ast.AST, classes: dict[str, str]) -> str:
