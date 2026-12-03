@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import tempfile
 import zipfile
 from dataclasses import asdict, dataclass
@@ -12,6 +13,7 @@ from conduit.analysis_cache import file_sha256, read_json, write_json
 from conduit.impact.model import ApiChange
 
 _SKIP_DIRS = {"tests", "test", "testing", "__pycache__"}
+_IDENT = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,12 @@ class Symbol:
     # How a callable binds: ``instance`` / ``classmethod`` / ``staticmethod``, or
     # empty for module-level functions and class objects.
     binding: str = ""
+    #: True when the body is only an unconditional raise (tombstone stub).
+    raise_only_stub: bool = False
+    #: Identifier tokens from the raised message (filtered later against the surface).
+    stub_hints: tuple[str, ...] = ()
+    #: Text of the raise message, when this is a raise-only stub.
+    stub_message: str = ""
 
 
 def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
@@ -91,22 +99,45 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
                 )
             )
         else:
-            if other.deprecated and not sym.deprecated:
+            # Raise-only stubs are removals, not signature edits. Diffing params
+            # would report param_removed (named params vanished into *args/**kwargs)
+            # and leave empty candidates while the call still raises.
+            if other.raise_only_stub and not sym.raise_only_stub:
+                message = (other.stub_message or "").strip()
+                detail = f"{_short(name)} removed"
+                if message:
+                    detail = f"{detail}: {message}"
                 changes.append(
                     _alias(
                         ApiChange(
-                            kind="deprecated",
+                            kind="removed",
                             symbol=name,
                             old=name,
-                            new=name,
-                            detail=f"{_short(name)} deprecated",
-                            confidence="low",
+                            new="",
+                            detail=detail,
+                            confidence="high",
                             source="wheel",
                         ),
                         aliases,
                     )
                 )
-            changes.extend(_alias(item, aliases) for item in _signature(sym, other))
+            else:
+                if other.deprecated and not sym.deprecated:
+                    changes.append(
+                        _alias(
+                            ApiChange(
+                                kind="deprecated",
+                                symbol=name,
+                                old=name,
+                                new=name,
+                                detail=f"{_short(name)} deprecated",
+                                confidence="low",
+                                source="wheel",
+                            ),
+                            aliases,
+                        )
+                    )
+                changes.extend(_alias(item, aliases) for item in _signature(sym, other))
         shape = _response_shape_changed(
             name, old_returns, new_returns, other is None, new_typed
         )
@@ -155,6 +186,19 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
         added_signatures.setdefault(display, format_symbol_signature(sym, display=display))
         added_params.setdefault(display, symbol_param_names(sym))
     before_params = {name: symbol_param_names(sym) for name, sym in before.items()}
+    stub_names = {name for name, sym in after.items() if sym.raise_only_stub}
+    # Hints must name a real replacement on the new surface, not the stub itself.
+    hint_surface = new_public - stub_names
+    stub_hints: dict[str, tuple[str, ...]] = {}
+    for name, sym in after.items():
+        if not sym.raise_only_stub:
+            continue
+        prior = before.get(name)
+        if prior is not None and prior.raise_only_stub:
+            continue
+        grounded = _stub_hints_on_surface(sym.stub_hints, hint_surface)
+        if grounded:
+            stub_hints[name] = grounded
     diff = _WheelDiff(changes)
     diff.return_classes = _return_classes(old_index)
     diff.methods = _method_owners(old_index)
@@ -162,6 +206,7 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     diff.added_signatures = added_signatures
     diff.added_params = added_params
     diff.before_params = before_params
+    diff.stub_hints = stub_hints
     if cache_key is not None:
         write_json("diff", cache_key, _diff_to_cache(diff))
     return diff
@@ -201,6 +246,7 @@ def _diff_to_cache(diff: _WheelDiff) -> dict:
         "added_signatures": dict(diff.added_signatures),
         "added_params": {key: list(values) for key, values in diff.added_params.items()},
         "before_params": {key: list(values) for key, values in diff.before_params.items()},
+        "stub_hints": {key: list(values) for key, values in diff.stub_hints.items()},
     }
 
 
@@ -252,6 +298,12 @@ def _diff_from_cache(payload: dict) -> _WheelDiff | None:
             str(key): tuple(values) if isinstance(values, list) else ()
             for key, values in before_params.items()
         }
+    stub_hints = payload.get("stub_hints") or {}
+    if isinstance(stub_hints, dict):
+        diff.stub_hints = {
+            str(key): tuple(values) if isinstance(values, list) else ()
+            for key, values in stub_hints.items()
+        }
     return diff
 
 
@@ -265,6 +317,8 @@ class _WheelDiff(list):
     ``added_signatures`` maps qualnames present only in the newer wheel to a
     short signature string (for apply replacement candidates).
     ``added_params`` / ``before_params`` hold parameter names for scoring.
+    ``stub_hints`` maps a raise-only stub qualname to public names grounded
+    in the new surface (from the raise message).
     """
 
     return_classes: dict[str, set[str]]
@@ -273,6 +327,7 @@ class _WheelDiff(list):
     added_signatures: dict[str, str]
     added_params: dict[str, tuple[str, ...]]
     before_params: dict[str, tuple[str, ...]]
+    stub_hints: dict[str, tuple[str, ...]]
 
     def __init__(self, changes: list[ApiChange]) -> None:
         super().__init__(changes)
@@ -282,6 +337,7 @@ class _WheelDiff(list):
         self.added_signatures = {}
         self.added_params = {}
         self.before_params = {}
+        self.stub_hints = {}
 
 
 def load_api(
@@ -383,6 +439,9 @@ def _api_from_cache(payload: dict) -> dict[str, Symbol] | None:
             required=tuple(raw.get("required") or ()),
             deprecated=bool(raw.get("deprecated")),
             binding=str(raw.get("binding") or ""),
+            raise_only_stub=bool(raw.get("raise_only_stub")),
+            stub_hints=tuple(raw.get("stub_hints") or ()),
+            stub_message=str(raw.get("stub_message") or ""),
         )
     return found
 
@@ -410,8 +469,17 @@ def _class_methods(node: ast.ClassDef) -> list[ast.AST]:
 
 
 def _clone(qual: str, sym: Symbol) -> Symbol:
-    return Symbol(qual, sym.params, sym.kwonly, sym.required, sym.deprecated, sym.binding)
-
+    return Symbol(
+        qual,
+        sym.params,
+        sym.kwonly,
+        sym.required,
+        sym.deprecated,
+        sym.binding,
+        sym.raise_only_stub,
+        sym.stub_hints,
+        sym.stub_message,
+    )
 
 def _dynamic_members(
     pool: dict[str, Symbol],
@@ -654,17 +722,7 @@ def _apply_lazy_reexports(
                     public = f"{module}.{name}{rest}"
                     if any(part.startswith("_") for part in public.split(".")):
                         continue
-                    found.setdefault(
-                        public,
-                        Symbol(
-                            public,
-                            sym.params,
-                            sym.kwonly,
-                            sym.required,
-                            sym.deprecated,
-                            sym.binding,
-                        ),
-                    )
+                    found.setdefault(public, _clone(public, sym))
                 continue
             qual = f"{target}.{name}"
             sym = all_symbols.get(qual)
@@ -672,17 +730,7 @@ def _apply_lazy_reexports(
             if sym is None:
                 found.setdefault(public, Symbol(public, (), (), (), False, ""))
             else:
-                found.setdefault(
-                    public,
-                    Symbol(
-                        public,
-                        sym.params,
-                        sym.kwonly,
-                        sym.required,
-                        sym.deprecated,
-                        sym.binding,
-                    ),
-                )
+                found.setdefault(public, _clone(public, sym))
 
 
 def _lazy_import_map(tree: ast.AST) -> dict[str, tuple[str, bool]]:
@@ -848,7 +896,230 @@ def _symbol(qualname: str, node: ast.AST) -> Symbol:
         )
     assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     params, kwonly, required = _params(node)
-    return Symbol(qualname, params, kwonly, required, _deprecated(node), _binding_kind(node))
+    stub = is_raise_only_stub(node)
+    hints = stub_message_hints(node) if stub else ()
+    message = stub_raise_message(node) if stub else ""
+    return Symbol(
+        qualname,
+        params,
+        kwonly,
+        required,
+        _deprecated(node),
+        _binding_kind(node),
+        stub,
+        hints,
+        message,
+    )
+
+
+def is_raise_only_stub(node: ast.AST) -> bool:
+    """True when a callable's body (ignoring docstring / plain assignments) only raises.
+
+    Guard functions that raise conditionally, ``@abstractmethod`` methods, and
+    ``NotImplementedError`` placeholders are not tombstones.
+    """
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    if _is_abstractmethod(node):
+        return False
+    return _body_only_raises(node)
+
+
+def stub_message_hints(node: ast.AST) -> tuple[str, ...]:
+    """Identifier tokens mentioned in a raise-only stub's message / example."""
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return ()
+    texts: list[str] = []
+    for child in node.body:
+        texts.extend(_string_texts(child))
+    found: list[str] = []
+    seen: set[str] = set()
+    for text in texts:
+        for match in _IDENT.finditer(text):
+            name = match.group(1)
+            if name in seen or name in _STUB_HINT_STOPWORDS:
+                continue
+            seen.add(name)
+            found.append(name)
+    return tuple(found)
+
+
+def stub_raise_message(node: ast.AST) -> str:
+    """Primary string argument of the unconditional raise, if any."""
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return ""
+    body = _strip_stub_preamble(node.body)
+    if len(body) != 1 or not isinstance(body[0], ast.Raise) or body[0].exc is None:
+        return ""
+    exc = body[0].exc
+    if isinstance(exc, ast.Call):
+        for arg in exc.args:
+            texts = _string_texts(arg)
+            if texts:
+                return texts[0]
+    return ""
+
+
+def _stub_hints_on_surface(hints: tuple[str, ...], new_public: set[str]) -> tuple[str, ...]:
+    """Public surface names (by leaf) that appear in a stub raise message."""
+    if not hints or not new_public:
+        return ()
+    by_leaf: dict[str, list[str]] = {}
+    for name in new_public:
+        leaf = name.rsplit(".", 1)[-1]
+        by_leaf.setdefault(leaf, []).append(name)
+    found: list[str] = []
+    seen: set[str] = set()
+    for hint in hints:
+        for cand in by_leaf.get(hint, ()):
+            if cand in seen:
+                continue
+            seen.add(cand)
+            found.append(cand)
+    # Prefer PascalCase client/type names first when several hints hit.
+    found.sort(
+        key=lambda name: (
+            0 if name.rsplit(".", 1)[-1][:1].isupper() else 1,
+            len(name),
+        )
+    )
+    return tuple(found)
+
+
+def _is_abstractmethod(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for deco in node.decorator_list:
+        if _callable_name(deco) == "abstractmethod":
+            return True
+    return False
+
+
+def _body_only_raises(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    body = _strip_stub_preamble(node.body)
+    if len(body) != 1 or not isinstance(body[0], ast.Raise):
+        return False
+    # Any ``return`` elsewhere means this is not a pure tombstone.
+    for child in _walk_function(node):
+        if isinstance(child, ast.Return):
+            return False
+    if _raises_not_implemented(body[0].exc):
+        return False
+    return True
+
+
+def _strip_stub_preamble(body: list[ast.stmt]) -> list[ast.stmt]:
+    """Drop a leading docstring and plain assignments used to build the message."""
+    out = list(body)
+    if out and isinstance(out[0], ast.Expr) and _is_docstring(out[0]):
+        out = out[1:]
+    while out and _is_plain_assignment(out[0]):
+        out = out[1:]
+    return out
+
+
+def _raises_not_implemented(exc: ast.AST | None) -> bool:
+    if exc is None:
+        return False
+    target = exc.func if isinstance(exc, ast.Call) else exc
+    if isinstance(target, ast.Name):
+        return target.id == "NotImplementedError"
+    if isinstance(target, ast.Attribute):
+        return target.attr == "NotImplementedError"
+    return False
+
+
+def _is_docstring(node: ast.stmt) -> bool:
+    return (
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    )
+
+
+def _is_plain_assignment(node: ast.stmt) -> bool:
+    """Allow string / example bindings used only to build the raise message."""
+    if isinstance(node, ast.Assign):
+        return _is_message_expr(node.value)
+    if isinstance(node, ast.AnnAssign) and node.value is not None:
+        return _is_message_expr(node.value)
+    return False
+
+
+def _is_message_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return True
+    if isinstance(node, ast.JoinedStr):
+        return True
+    if isinstance(node, ast.Name):
+        return True
+    if isinstance(node, ast.Attribute):
+        return True
+    if isinstance(node, ast.Call):
+        return all(_is_message_expr(arg) for arg in node.args) and all(
+            _is_message_expr(kw.value) for kw in node.keywords if kw.value is not None
+        )
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        return _is_message_expr(node.left) and _is_message_expr(node.right)
+    return False
+
+
+def _string_texts(node: ast.AST) -> list[str]:
+    found: list[str] = []
+    for child in ast.walk(node):
+        if isinstance(child, ast.Constant) and isinstance(child.value, str):
+            found.append(child.value)
+    return found
+
+
+_STUB_HINT_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "as",
+        "at",
+        "be",
+        "by",
+        "call",
+        "class",
+        "client",
+        "create",
+        "def",
+        "do",
+        "else",
+        "example",
+        "for",
+        "from",
+        "get",
+        "if",
+        "import",
+        "in",
+        "instead",
+        "instance",
+        "is",
+        "level",
+        "longer",
+        "method",
+        "name",
+        "no",
+        "not",
+        "now",
+        "of",
+        "or",
+        "os",
+        "package",
+        "please",
+        "return",
+        "self",
+        "something",
+        "stuff",
+        "the",
+        "there",
+        "to",
+        "top",
+        "use",
+        "your",
+    }
+)
 
 
 def _binding_kind(node: ast.AST) -> str:

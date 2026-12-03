@@ -150,6 +150,7 @@ def collect_impacts(
                     getattr(changes, "added_signatures", None) or {},
                     added_params=getattr(changes, "added_params", None) or {},
                     before_params=getattr(changes, "before_params", None) or {},
+                    stub_hints=getattr(changes, "stub_hints", None) or {},
                 )
             )
         if rest_changes:
@@ -433,6 +434,7 @@ def _changes_for(
                 changes.added_signatures = getattr(wheel_diff, "added_signatures", {}) or {}
                 changes.added_params = getattr(wheel_diff, "added_params", {}) or {}
                 changes.before_params = getattr(wheel_diff, "before_params", {}) or {}
+                changes.stub_hints = getattr(wheel_diff, "stub_hints", {}) or {}
                 compared = True
                 wheel_compared = True
                 spec_changes, spec_compared, spec_note = diff_shipped_specs(
@@ -532,6 +534,7 @@ class _ChangeList(list):
     added_signatures: dict
     added_params: dict
     before_params: dict
+    stub_hints: dict
 
     def __init__(self) -> None:
         super().__init__()
@@ -541,6 +544,7 @@ class _ChangeList(list):
         self.added_signatures = {}
         self.added_params = {}
         self.before_params = {}
+        self.stub_hints = {}
 
 
 def _with_candidates(
@@ -549,6 +553,7 @@ def _with_candidates(
     *,
     added_params: dict[str, tuple[str, ...]] | None = None,
     before_params: dict[str, tuple[str, ...]] | None = None,
+    stub_hints: dict[str, tuple[str, ...]] | None = None,
 ) -> list[Impact]:
     """Attach newer-wheel replacement candidates to removed (and similar) impacts."""
     if not added_signatures:
@@ -558,6 +563,7 @@ def _with_candidates(
     from conduit.impact.candidates import needs_replacement_candidates, pick_candidates
 
     before = before_params or {}
+    hints = stub_hints or {}
     out: list[Impact] = []
     for item in impacts:
         if not needs_replacement_candidates(kind=item.kind, new=item.new):
@@ -570,6 +576,7 @@ def _with_candidates(
             added_signatures,
             added_params=added_params,
             old_params=old_params,
+            hint_names=hints.get(item.symbol) or hints.get(item.old) or (),
         )
         out.append(replace(item, candidates=tuple(cands)))
     return out
