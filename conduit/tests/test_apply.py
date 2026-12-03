@@ -3298,3 +3298,303 @@ def test_import_swap_why_comes_from_the_diff_not_the_model():
     assert import_swap_why(before, after, 5) == ""  # not an import line
     dropped = "import os\n\n\ndef f(x):\n    return x\n"
     assert import_swap_why(before, dropped, 2).startswith("Removed the import `from pkg.types import Completion`")
+
+
+def _gizmo_removed_payload(*, path: str = "mod.py", import_line: int = 1, call_line: int = 4) -> dict:
+    """acmekit 1.0 ``Gizmo.build`` removed; 2.0 uses ``Client().gizmos``."""
+    return {
+        "dependency": "acmekit",
+        "impacts": [
+            {
+                "dependency": "acmekit",
+                "from_version": "1.0",
+                "to_version": "2.0",
+                "change": "Gizmo removed; use Client().gizmos.build / abuild",
+                "confidence": "high",
+                "source": "wheel",
+                "kind": "removed",
+                "symbol": "acmekit.Gizmo",
+                "old": "Gizmo.build(cls, *, size, label=None)",
+                "new": "Client.gizmos.build(self, *, dimensions, label=None)",
+                "candidates": [
+                    {"symbol": "acmekit.Client.gizmos.abuild", "score": 0.9},
+                    {"symbol": "acmekit.Client.gizmos.build", "score": 0.85},
+                ],
+                "sites": [
+                    {"path": path, "line": import_line, "expr": "import Gizmo", "confidence": "high"},
+                    {"path": path, "line": call_line, "expr": "Gizmo.build", "confidence": "high"},
+                ],
+            }
+        ],
+        "deprecations": [],
+        "diffed": ["acmekit"],
+        "notes": [],
+    }
+
+
+def test_import_site_whole_file_rewrite_does_not_skip_call_site(tmp_path: Path, monkeypatch):
+    """Import-site answers that rewrite the whole file are clamped to the import span;
+    the call site still gets its own prompt (kwargs / await / return shape)."""
+    import conduit.apply.engine as engine
+
+    monkeypatch.setattr(engine, "remaining_breaks", lambda *a, **k: [])
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "mod.py").write_text(
+        textwrap.dedent(
+            """\
+            from acmekit import Gizmo
+
+            async def fetch(size):
+                result = Gizmo.build(size=size)
+                return result[0]["text"]
+            """
+        ),
+        encoding="utf-8",
+    )
+    sites = sites_from_payload(_gizmo_removed_payload())
+    whole_file = textwrap.dedent(
+        """\
+        from acmekit import Client
+
+        async def fetch(size):
+            result = Client().gizmos.build(size=size)
+            return result[0]["text"]
+        """
+    )
+    call_fix = textwrap.dedent(
+        """\
+        async def fetch(size):
+            result = await Client().gizmos.abuild(dimensions=size)
+            return result.items[0].body
+        """
+    )
+    client = FakeModelClient(
+        responses=[
+            json.dumps({"function_source": whole_file, "new_imports": []}),
+            "import Client",
+            json.dumps({"function_source": call_fix, "new_imports": []}),
+            "await abuild with new return shape",
+        ]
+    )
+    report = apply_sites(
+        sites,
+        ApplyConfig(root=root, settings=_settings(), write=True, client=client, recheck_impact=True),
+    )
+    import_result, call_result = report.results
+    assert import_result.site.line == 1
+    assert call_result.status != SiteStatus.SKIPPED, (call_result.status, call_result.why)
+    assert call_result.status in {
+        SiteStatus.FIXED_UNVERIFIED,
+        SiteStatus.FIXED_VERIFIED,
+        SiteStatus.FIXED_NOT_COVERED,
+    }, (call_result.status, call_result.error)
+    text = (root / "mod.py").read_text(encoding="utf-8")
+    assert "from acmekit import Client" in text
+    assert "Gizmo" not in text
+    assert "await Client().gizmos.abuild(dimensions=size)" in text
+    assert 'result[0]["text"]' not in text
+    assert text.count("async def fetch") == 1
+    # Call-site propose saw the call facts, not only the import rewrite.
+    call_prompt = client.calls[2]["turns"][-1].content
+    assert "Gizmo.build" in call_prompt or "flagged_line" in call_prompt
+
+
+def test_import_site_line_edits_cannot_swallow_peer_call_site(tmp_path: Path, monkeypatch):
+    """line_edits from the import site must not rewrite a call that has its own site."""
+    import conduit.apply.engine as engine
+
+    monkeypatch.setattr(engine, "remaining_breaks", lambda *a, **k: [])
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "mod.py").write_text(
+        textwrap.dedent(
+            """\
+            from acmekit import Gizmo
+
+            async def fetch(size):
+                result = Gizmo.build(size=size)
+                return result[0]["text"]
+            """
+        ),
+        encoding="utf-8",
+    )
+    sites = sites_from_payload(_gizmo_removed_payload())
+    import_reply = json.dumps(
+        {
+            "function_source": "from acmekit import Client",
+            "new_imports": [],
+            "line_edits": [{"line": 4, "new": "    result = Client().gizmos.build(size=size)"}],
+        }
+    )
+    call_fix = textwrap.dedent(
+        """\
+        async def fetch(size):
+            result = await Client().gizmos.abuild(dimensions=size)
+            return result.items[0].body
+        """
+    )
+    client = FakeModelClient(
+        responses=[
+            import_reply,
+            "import Client",
+            json.dumps({"function_source": call_fix, "new_imports": []}),
+            "await abuild",
+        ]
+    )
+    report = apply_sites(
+        sites,
+        ApplyConfig(root=root, settings=_settings(), write=True, client=client, recheck_impact=True),
+    )
+    assert report.results[1].status != SiteStatus.SKIPPED
+    text = (root / "mod.py").read_text(encoding="utf-8")
+    assert "await Client().gizmos.abuild(dimensions=size)" in text
+    assert "size=size" not in text or "dimensions=size" in text
+
+
+def test_import_only_site_still_rewrites(tmp_path: Path, monkeypatch):
+    """A file with only an import site still applies the import change."""
+    import conduit.apply.engine as engine
+
+    monkeypatch.setattr(engine, "remaining_breaks", lambda *a, **k: [])
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "mod.py").write_text("from acmekit import Gizmo\n", encoding="utf-8")
+    payload = _gizmo_removed_payload()
+    payload["impacts"][0]["sites"] = [
+        {"path": "mod.py", "line": 1, "expr": "import Gizmo", "confidence": "high"}
+    ]
+    sites = sites_from_payload(payload)
+    client = FakeModelClient(
+        responses=[
+            json.dumps({"function_source": "from acmekit import Client", "new_imports": []}),
+            "import Client",
+        ]
+    )
+    report = apply_sites(
+        sites,
+        ApplyConfig(root=root, settings=_settings(), write=True, client=client, recheck_impact=True),
+    )
+    (result,) = report.results
+    assert result.status in {
+        SiteStatus.FIXED_UNVERIFIED,
+        SiteStatus.FIXED_VERIFIED,
+        SiteStatus.FIXED_NOT_COVERED,
+    }, (result.status, result.error)
+    assert (root / "mod.py").read_text(encoding="utf-8") == "from acmekit import Client\n"
+
+
+def test_multiline_import_span_is_clamped(tmp_path: Path, monkeypatch):
+    """A parenthesized multi-line import is the whole site span; extras are dropped."""
+    import conduit.apply.engine as engine
+    from conduit.apply.context import build_context_pack, is_import_span
+
+    monkeypatch.setattr(engine, "remaining_breaks", lambda *a, **k: [])
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "mod.py").write_text(
+        textwrap.dedent(
+            """\
+            from acmekit import (
+                Gizmo,
+                Helper,
+            )
+
+            async def fetch(size):
+                result = Gizmo.build(size=size)
+                return result[0]["text"]
+            """
+        ),
+        encoding="utf-8",
+    )
+    pack = build_context_pack(root, sites_from_payload(_gizmo_removed_payload(import_line=2, call_line=8))[0])
+    assert pack.function_start_line == 1 and pack.function_end_line == 4
+    assert is_import_span(pack.full_source, pack.function_start_line, pack.function_end_line)
+
+    sites = sites_from_payload(_gizmo_removed_payload(import_line=2, call_line=8))
+    whole = textwrap.dedent(
+        """\
+        from acmekit import Client
+
+        async def fetch(size):
+            result = Client().gizmos.build(size=size)
+            return result[0]["text"]
+        """
+    )
+    call_fix = textwrap.dedent(
+        """\
+        async def fetch(size):
+            result = await Client().gizmos.abuild(dimensions=size)
+            return result.items[0].body
+        """
+    )
+    client = FakeModelClient(
+        responses=[
+            json.dumps({"function_source": whole, "new_imports": []}),
+            "import Client",
+            json.dumps({"function_source": call_fix, "new_imports": []}),
+            "await abuild",
+        ]
+    )
+    report = apply_sites(
+        sites,
+        ApplyConfig(root=root, settings=_settings(), write=True, client=client, recheck_impact=True),
+    )
+    assert all(item.status != SiteStatus.SKIPPED for item in report.results)
+    text = (root / "mod.py").read_text(encoding="utf-8")
+    assert "from acmekit import Client" in text
+    assert "Gizmo" not in text
+    assert "await Client().gizmos.abuild(dimensions=size)" in text
+    assert text.count("async def fetch") == 1
+
+
+def test_import_site_prompt_requires_import_only(tmp_path: Path):
+    from conduit.apply.context import build_context_pack
+    from conduit.apply.prompts import propose_messages
+
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "mod.py").write_text(
+        textwrap.dedent(
+            """\
+            from acmekit import Gizmo
+
+            async def fetch(size):
+                result = Gizmo.build(size=size)
+                return result[0]["text"]
+            """
+        ),
+        encoding="utf-8",
+    )
+    pack = build_context_pack(root, sites_from_payload(_gizmo_removed_payload())[0])
+    system = propose_messages(pack)[0][1]
+    assert "ONLY the" in system and "import statement" in system
+
+
+def test_relocate_finds_call_by_expression_after_import_grows(tmp_path: Path):
+    from conduit.apply.engine import _relocate
+
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "mod.py").write_text(
+        textwrap.dedent(
+            """\
+            from acmekit import (
+                Client,
+            )
+
+            async def fetch(size):
+                result = Gizmo.build(size=size)
+                return result[0]["text"]
+            """
+        ),
+        encoding="utf-8",
+    )
+    site = sites_from_payload(_gizmo_removed_payload(call_line=4))[1]
+    # Exact line text still present after the import grew: relocate by text.
+    moved = _relocate(root, site, "result = Gizmo.build(size=size)")
+    assert moved is not None and moved.line == 6
+    # Stale text gone: fall back to the site's expression (Gizmo.build).
+    moved_expr = _relocate(root, site, "result = Gizmo.build(size=size, label=None)")
+    assert moved_expr is not None and moved_expr.line == 6
+

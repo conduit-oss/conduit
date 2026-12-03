@@ -23,6 +23,7 @@ from conduit.apply.context import (
     ContextError,
     build_context_pack,
     enclosing_function,
+    is_import_span,
     module_statement,
     name_uses,
     removed_names,
@@ -42,6 +43,7 @@ from conduit.apply.plain import plain_why
 from conduit.apply.prompts import propose_messages, summarize_messages
 from conduit.apply.unused import drop_unused_imports
 from conduit.apply.splice import (
+    ModelEdit,
     PatchError,
     parse_model_edit,
     resolve_line_edits,
@@ -133,6 +135,9 @@ class ApplyConfig:
     #: When True (default), retry loops use the baseline line-hit map to run only
     #: tests that cover changed lines. The final verdict always uses the full suite.
     targeted_tests: bool = True
+    #: path -> every impact line in this apply. An import-site rewrite must not
+    #: edit another site's line; those keep their own prompt.
+    site_lines: dict[str, frozenset[int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -219,6 +224,7 @@ def apply_sites(sites: list[ImpactSite], config: ApplyConfig) -> ApplyReport:
         owns_client = True
     try:
         selected = sites if config.max_sites is None else sites[: config.max_sites]
+        config = replace(config, site_lines=_site_lines_by_path(selected))
         if config.test_cmd and not config.dry_run and client is not None:
             _apply_batch(selected, config, client, report)
             _fill_why(report)
@@ -261,7 +267,14 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
         lines = _Lines(paths=[])
         accepted: dict[int, dict[str, Any]] = {}  # id(site) -> sink, in application order
         routes = _RouteState(accepted=accepted)
-        work = replace(config, root=scratch, write=True, test_cmd=None, routes=routes)
+        work = replace(
+            config,
+            root=scratch,
+            write=True,
+            test_cmd=None,
+            routes=routes,
+            site_lines=config.site_lines or _site_lines_by_path(selected),
+        )
         slots: dict[int, int] = {}
         texts_of: dict[int, str] = {}
         covered, texts = _one_per_function(config.root, selected)
@@ -1171,6 +1184,14 @@ def _names_removed_class(site: ImpactSite) -> bool:
     return site.kind == "removed" and tail[:1].isupper() and tail == site.symbol.rsplit(".", 1)[-1]
 
 
+def _site_lines_by_path(sites: list[ImpactSite]) -> dict[str, frozenset[int]]:
+    """Map each path to the impact lines applied in this run."""
+    grouped: dict[str, set[int]] = {}
+    for site in sites:
+        grouped.setdefault(site.path, set()).add(site.line)
+    return {path: frozenset(lines) for path, lines in grouped.items()}
+
+
 def _one_per_function(root: Path, sites: list[ImpactSite]) -> tuple[dict[int, str], dict[int, str]]:
     """The rewrite replaces a whole function and the recheck covers its span,
     so one site per enclosing function *and removed symbol* is enough; the
@@ -1199,18 +1220,129 @@ def _one_per_function(root: Path, sites: list[ImpactSite]) -> tuple[dict[int, st
     return covered, texts
 
 
-def _relocate(root: Path, site: ImpactSite, text: str) -> ImpactSite | None:
-    """Earlier written fixes shift lines: find the site's original line text again."""
+def _expr_matches(text: str, needle: str) -> bool:
+    if not text or not needle:
+        return False
+    return text == needle or text.endswith("." + needle) or needle.endswith("." + text)
+
+
+def _lines_with_expr(source: str, expr: str) -> list[int]:
+    """1-based lines whose AST still carries ``expr`` (call/attr/name/import)."""
+    needle = (expr or "").strip()
+    if not needle:
+        return []
     try:
-        lines = (root / site.path).read_text(encoding="utf-8").splitlines()
+        tree = ast.parse(source)
+    except SyntaxError:
+        return [number for number, line in enumerate(source.splitlines(), 1) if needle in line]
+    hits: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            try:
+                text = ast.unparse(node.func)
+            except Exception:  # noqa: BLE001 — fall back below
+                text = ""
+            if _expr_matches(text, needle):
+                hits.append(node.lineno)
+        elif isinstance(node, ast.Attribute):
+            try:
+                text = ast.unparse(node)
+            except Exception:  # noqa: BLE001
+                text = ""
+            if _expr_matches(text, needle) or node.attr == needle.rsplit(".", 1)[-1] and needle.endswith(node.attr):
+                hits.append(node.lineno)
+        elif isinstance(node, ast.Name) and (
+            node.id == needle or needle.endswith("." + node.id)
+        ):
+            hits.append(node.lineno)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if needle in {bound, alias.name, f"import {bound}", f"import {alias.name}"}:
+                    hits.append(node.lineno)
+                    break
+    if hits:
+        return sorted(set(hits))
+    return [number for number, line in enumerate(source.splitlines(), 1) if needle in line]
+
+
+def _relocate(root: Path, site: ImpactSite, text: str) -> ImpactSite | None:
+    """Earlier written fixes shift lines: find the site's original line text again.
+
+    When the line text is gone (or never recorded), fall back to the site's
+    expression so a call is not skipped just because an import line above moved.
+    """
+    try:
+        source = (root / site.path).read_text(encoding="utf-8")
     except OSError:
         return site
+    lines = source.splitlines()
     if not text or (0 < site.line <= len(lines) and lines[site.line - 1].strip() == text):
         return site
     hits = [number for number, line in enumerate(lines, 1) if line.strip() == text]
     if not hits:
+        hits = _lines_with_expr(source, site.expr)
+    if not hits:
         return None
     return replace(site, line=min(hits, key=lambda number: abs(number - site.line)))
+
+
+def _import_statements_only(function_source: str) -> str:
+    """Keep only top-level import statements from a model ``function_source``."""
+    text = textwrap.dedent((function_source or "").strip("\n"))
+    if not text.strip():
+        return ""
+    text = text + "\n"
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return function_source
+    if not tree.body:
+        return ""
+    lines = text.splitlines(keepends=True)
+    chunks: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        end = getattr(node, "end_lineno", None) or node.lineno
+        chunks.append("".join(lines[node.lineno - 1 : end]))
+    return "".join(chunks)
+
+
+def _clamp_import_site_edit(pack: ContextPack, edit: ModelEdit, config: ApplyConfig) -> ModelEdit:
+    """Import sites may only change their import span; drop swallowed call edits.
+
+    When ``function_source`` mixes import statements with other code (a whole-file
+    rewrite), keep only the imports. A deliberate non-import replacement of the
+    span (delete, or a shim like ``Name = object``) is left alone.
+    ``line_edits`` that hit another impact site's line are dropped so that call
+    keeps its own prompt; annotation-only line_edits with no peer site still apply.
+    """
+    if pack.function_name or not is_import_span(
+        pack.full_source, pack.function_start_line, pack.function_end_line
+    ):
+        return edit
+    imports_only = _import_statements_only(edit.function_source)
+    whole_file = _has_non_import_stmts(edit.function_source) and bool(imports_only.strip())
+    clamped = imports_only if whole_file else edit.function_source
+    peers = set(config.site_lines.get(pack.file_path, ()))
+    peers.discard(pack.site.line)
+    kept_edits = tuple(item for item in edit.line_edits if item[0] not in peers)
+    if whole_file:
+        # Whole-file answer: do not also rewrite calls via line_edits.
+        kept_edits = ()
+    return ModelEdit(function_source=clamped, new_imports=edit.new_imports, line_edits=kept_edits)
+
+
+def _has_non_import_stmts(function_source: str) -> bool:
+    text = textwrap.dedent((function_source or "").strip("\n"))
+    if not text.strip():
+        return False
+    try:
+        tree = ast.parse(text + "\n")
+    except SyntaxError:
+        return True
+    return any(not isinstance(node, (ast.Import, ast.ImportFrom)) for node in tree.body)
 
 
 def _apply_one(
@@ -1308,6 +1440,7 @@ def _apply_one(
             site_tokens += charge
             report.tokens_used += used
             edit = resolve_line_edits(pack, parse_model_edit(edit_text))
+            edit = _clamp_import_site_edit(pack, edit, config)
             patched, diff, span = splice_edit_with_span(pack, edit)
             cleaned, span = drop_unused_imports(pack.full_source, patched, span, site.path, config.root)
             if cleaned != patched:

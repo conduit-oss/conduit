@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 
+from conduit.apply.context import is_import_span
 from conduit.apply.inventory import format_inventory_line
 from conduit.apply.models import ContextPack
 
@@ -39,6 +40,12 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "  alias through it (_client.attr.method = ...). Never leave the removed name\n"
         "  in place; if that rewrite is not possible, the site needs a human.\n"
     )
+    if is_import_span(pack.full_source, pack.function_start_line, pack.function_end_line):
+        system += (
+            "- This site is an import statement: function_source must contain ONLY the\n"
+            "  rewritten import statement(s) for this span. Do not rewrite calls, functions,\n"
+            "  or other lines of the file in function_source; those have their own sites.\n"
+        )
     user = {
         "file": pack.file_path,
         "flagged_line": pack.site.line,
