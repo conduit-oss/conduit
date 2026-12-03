@@ -56,13 +56,20 @@ def leaf_name(symbol: str) -> str:
 
 
 def format_symbol_signature(sym: Symbol, *, display: str | None = None) -> str:
-    """Render ``name(params)``. ``display`` overrides the qualname (instance paths)."""
+    """Render ``name(params)``. ``display`` overrides the qualname (instance paths).
+
+    Coroutine functions (``async def``) are prefixed with ``async `` so apply
+    prompts and post-checks can require ``await`` at call sites.
+    """
     params = list(sym.params)
     if sym.kwonly:
         params.append("*")
         params.extend(sym.kwonly)
     name = display or sym.qualname
-    return f"{name}({', '.join(params)})"
+    rendered = f"{name}({', '.join(params)})"
+    if sym.is_async:
+        return f"async {rendered}"
+    return rendered
 
 
 def symbol_param_names(sym: Symbol) -> tuple[str, ...]:
@@ -77,12 +84,13 @@ def pick_candidates(
     old_params: Iterable[str] | None = None,
     call_kwargs: Iterable[str] | None = None,
     limit: int = MAX_CANDIDATES,
-) -> list[dict[str, str]]:
-    """Return up to ``limit`` ``{symbol, signature}`` replacement rows.
+) -> list[dict[str, object]]:
+    """Return up to ``limit`` ``{symbol, signature, async}`` replacement rows.
 
     Prefer callables with real parameters, leaf-name matches, shared path
     tokens (package-root tokens that dominate the added set are down-weighted),
     and parameter overlap with the removed signature / call-site kwargs.
+    ``async`` is true when the signature was built from ``async def``.
     """
     want = symbol_tokens(removed_symbol)
     params_map = added_params or {}
@@ -132,18 +140,26 @@ def pick_candidates(
         )
         scored.append((score, name, signature))
     scored.sort(key=lambda item: item[0], reverse=True)
-    out: list[dict[str, str]] = []
+    out: list[dict[str, object]] = []
     for _score, name, signature in scored[: max(0, limit)]:
         out.append(
             {
                 "symbol": name,
                 "signature": signature[:MAX_SIGNATURE_CHARS],
+                "async": _signature_is_async(signature),
             }
         )
     return out
 
 
+def _signature_is_async(signature: str) -> bool:
+    return signature.lstrip().startswith("async ")
+
+
 def _params_from_signature(signature: str) -> set[str]:
+    signature = signature.strip()
+    if signature.startswith("async "):
+        signature = signature[6:].lstrip()
     if "(" not in signature or not signature.endswith(")"):
         return set()
     inner = signature[signature.index("(") + 1 : -1].strip()

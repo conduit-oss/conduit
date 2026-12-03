@@ -30,6 +30,14 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "- If feedback says a value has the wrong type or lacks an attribute in the new\n"
         "  release, build or read a value of the expected type inside this function from\n"
         "  its own inputs (helpers outside this function keep their current types).\n"
+        "- When a candidate has \"async\": true (or its signature starts with \"async \"),\n"
+        "  it is a coroutine function: call it with await inside an async def. Do not\n"
+        "  return the bare coroutine. A sync def caller must not insert await.\n"
+        "- When rewriting an assignment or alias of a removed callable, an instance-path\n"
+        "  candidate (Owner().attr.method) cannot be assigned to as a class attribute.\n"
+        "  Create one module-level instance (e.g. _client = Owner(...)) and patch or\n"
+        "  alias through it (_client.attr.method = ...). Never leave the removed name\n"
+        "  in place; if that rewrite is not possible, the site needs a human.\n"
     )
     user = {
         "file": pack.file_path,

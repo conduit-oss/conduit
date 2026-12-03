@@ -24,6 +24,8 @@ class Symbol:
     # How a callable binds: ``instance`` / ``classmethod`` / ``staticmethod``, or
     # empty for module-level functions and class objects.
     binding: str = ""
+    # True when the defining node is ``async def`` (coroutine function).
+    is_async: bool = False
 
 
 def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
@@ -383,6 +385,7 @@ def _api_from_cache(payload: dict) -> dict[str, Symbol] | None:
             required=tuple(raw.get("required") or ()),
             deprecated=bool(raw.get("deprecated")),
             binding=str(raw.get("binding") or ""),
+            is_async=bool(raw.get("is_async")),
         )
     return found
 
@@ -410,7 +413,9 @@ def _class_methods(node: ast.ClassDef) -> list[ast.AST]:
 
 
 def _clone(qual: str, sym: Symbol) -> Symbol:
-    return Symbol(qual, sym.params, sym.kwonly, sym.required, sym.deprecated, sym.binding)
+    return Symbol(
+        qual, sym.params, sym.kwonly, sym.required, sym.deprecated, sym.binding, sym.is_async
+    )
 
 
 def _dynamic_members(
@@ -663,6 +668,7 @@ def _apply_lazy_reexports(
                             sym.required,
                             sym.deprecated,
                             sym.binding,
+                            sym.is_async,
                         ),
                     )
                 continue
@@ -681,6 +687,7 @@ def _apply_lazy_reexports(
                         sym.required,
                         sym.deprecated,
                         sym.binding,
+                        sym.is_async,
                     ),
                 )
 
@@ -848,7 +855,15 @@ def _symbol(qualname: str, node: ast.AST) -> Symbol:
         )
     assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     params, kwonly, required = _params(node)
-    return Symbol(qualname, params, kwonly, required, _deprecated(node), _binding_kind(node))
+    return Symbol(
+        qualname,
+        params,
+        kwonly,
+        required,
+        _deprecated(node),
+        _binding_kind(node),
+        isinstance(node, ast.AsyncFunctionDef),
+    )
 
 
 def _binding_kind(node: ast.AST) -> str:
