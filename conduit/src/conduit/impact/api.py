@@ -1085,6 +1085,9 @@ def _module_values(mods: dict[str, _Mod]) -> set[str]:
 
     Functions and classes are already in the callable surface. Names that
     start with ``_`` are not part of that surface.
+
+    Public submodules themselves (``pkg.sub``) are also part of the surface:
+    ``import pkg.sub`` breaks when that file is gone, even with no attribute use.
     """
     found: set[str] = set()
     for mod in mods.values():
@@ -1103,6 +1106,20 @@ def _module_values(mods: dict[str, _Mod]) -> set[str]:
                 if not _public(target.id) or target.id in defined:
                     continue
                 found.add(f"{mod.name}.{target.id}")
+    found |= _public_modules(mods)
+    return found
+
+
+def _public_modules(mods: dict[str, _Mod]) -> set[str]:
+    """Public submodule paths present in the wheel (``pkg.sub``, not the top package)."""
+    found: set[str] = set()
+    for name in mods:
+        parts = [part for part in name.split(".") if part]
+        if len(parts) < 2:
+            continue
+        if any(part.startswith("_") for part in parts):
+            continue
+        found.add(name)
     return found
 
 

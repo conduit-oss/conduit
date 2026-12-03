@@ -74,8 +74,15 @@ def _drop_unreached(service_map: ServiceMap) -> ServiceMap:
     An import by itself is not usage. A call, constructor, webhook, or
     other chain is. HTTP transports stay in the spec list so URL calls
     can be attributed, and disappear here when no chain names them.
+
+    Exception: a dotted import symbol (``import pkg.sub`` / ``from pkg import Name``)
+    is enough to keep the service so impact can flag a removed submodule or
+    type at that import line even when nothing else calls into the package.
     """
     reached = {chain.service for chain in service_map.chains}
+    for entry in service_map.entries:
+        if entry.kind.endswith(("_import", "_alias")) and "." in (entry.symbol or ""):
+            reached.add(entry.service)
     entries = tuple(entry for entry in service_map.entries if entry.service in reached)
     evidence = {
         service: text

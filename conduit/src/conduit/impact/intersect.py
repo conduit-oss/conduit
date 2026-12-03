@@ -284,8 +284,8 @@ def _python_match(
             return None
         how = _method_match(chain.sdk_method, change.symbol, change, peers, return_classes, surviving, methods)
         return None if how is None else min_confidence(min_confidence(change.confidence, "medium"), chain.confidence)
-    if chain.kind.endswith("_alias") and change.kind not in {"removed", "renamed"}:
-        # An import line only breaks when the imported name is gone.
+    if chain.kind.endswith(("_alias", "_import")) and change.kind not in {"removed", "renamed"}:
+        # An import line only breaks when the imported name (or module) is gone.
         return None
     how = _method_match(
         chain.sdk_method, change.symbol, change, peers, return_classes, surviving, methods

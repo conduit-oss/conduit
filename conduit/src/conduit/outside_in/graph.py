@@ -455,9 +455,10 @@ class _Scanner(ast.NodeVisitor):
         for alias in node.names:
             module = alias.name
             local = alias.asname or module.split(".")[0]
-            bound = module if alias.asname else module.split(".")[0]
+            # Keep the full dotted path (``import pkg.sub``). Binding still
+            # resolves the local name to the package root when there is no ``as``.
             self._add_import(
-                RawImport(node.lineno, local, 0, bound, None)
+                RawImport(node.lineno, local, 0, module, None)
             )
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
@@ -775,7 +776,12 @@ class _Resolver:
                 continue
             base = _kind_prefix(spec)
             kind = f"{base}_import" if raw.imported is None else f"{base}_alias"
-            symbol = binding.target or raw.local
+            # ``import pkg.sub`` stores the full path in raw.module so impact can
+            # match a removed submodule; the binding target stays the package root.
+            if raw.imported is None and raw.module:
+                symbol = raw.module
+            else:
+                symbol = binding.target or raw.local
             detail = raw.local if raw.local == symbol else f"{raw.local} = {symbol}"
             out.append(
                 Entry(
@@ -1037,11 +1043,20 @@ class _Resolver:
     def _resolve_import(self, raw: RawImport, rel: str) -> Binding:
         dotted = _absolute_module(rel, raw.level, raw.module)
         if raw.imported is None:
-            found = self._lookup_module(rel, dotted) if dotted else None
+            # ``import pkg.sub`` binds ``pkg``, not ``pkg.sub``. An ``as`` alias
+            # keeps the full module path as the binding target.
+            resolve_as = dotted or ""
+            if (
+                dotted
+                and "." in dotted
+                and raw.local == dotted.split(".")[0]
+            ):
+                resolve_as = dotted.split(".")[0]
+            found = self._lookup_module(rel, resolve_as) if resolve_as else None
             if found:
                 return Binding("module_local", found)
-            if dotted:
-                return Binding("external_module", dotted)
+            if resolve_as:
+                return Binding("external_module", resolve_as)
             return UNKNOWN
         if raw.imported == "*":
             return UNKNOWN
