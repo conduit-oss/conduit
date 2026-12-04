@@ -182,9 +182,17 @@ class _ModuleIndex:
         return self._exact.get(dotted)
 
 
-def analyze_python(root: Path, specs: tuple[ServiceSpec, ...]) -> ServiceMap:
+def analyze_python(
+    root: Path,
+    specs: tuple[ServiceSpec, ...],
+    *,
+    only_rels: set[str] | frozenset[str] | None = None,
+) -> ServiceMap:
     root = root.resolve()
-    rels = _python_files(root)
+    if only_rels is not None:
+        rels = sorted({path.replace("\\", "/") for path in only_rels})
+    else:
+        rels = _python_files(root)
     units: dict[str, ModUnit] = {}
     for rel in rels:
         path = root / rel

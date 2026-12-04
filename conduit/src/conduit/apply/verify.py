@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import tempfile
+import time
+from contextvars import ContextVar
 from pathlib import Path
+from typing import Any
 
 from conduit.apply.models import ImpactSite
-from conduit.apply.scratch import _SCRATCH_IGNORE, scratch_temp_parent
+from conduit.apply.scratch import _SCRATCH_IGNORE, scratch_file_overlay, scratch_temp_parent
+
+log = logging.getLogger("conduit.apply.verify")
+
+#: File-scoped recheck options for ``_breaks_listed`` (kept off the call signature
+#: so existing monkeypatches that pin keyword args keep working).
+_RECHECK_OPTS: ContextVar[dict[str, Any] | None] = ContextVar("conduit_recheck_opts", default=None)
 
 
 def site_cleared_by_impact(
@@ -33,12 +43,13 @@ def remaining_breaks(
     fixtures: Path | None = None,
     allow_network: bool = False,
     original: str | None = None,
+    file_scoped: bool = True,
 ) -> list[tuple[str, str]]:
     """``(finding, symbol)`` pairs impact still reports for the original site or the rewritten span.
 
-    Copies ``root`` to a scratch tree, writes ``patched`` over ``site.path``,
-    then calls ``collect_impacts`` for ``site.dependency`` with the same
-    from/to versions.
+    When ``file_scoped`` (default), avoids a whole-tree ``copytree``: stages
+    ``patched`` on the existing tree (restored after), builds a one-file overlay
+    for the service-map scan, and reuses a cached release diff across rechecks.
 
     When ``span`` is set (1-based, inclusive), only hits inside that span count:
     the original expression if the rewrite left it there, plus breaks the
@@ -48,19 +59,31 @@ def remaining_breaks(
     still counts if it shares the original expression (or line when expression
     is empty), so callers without a span keep the older whole-file check.
     """
+    if original is None:
+        try:
+            original = (root / site.path).read_text(encoding="utf-8")
+        except OSError:
+            original = ""
+    if file_scoped:
+        return _remaining_breaks_scoped(
+            root,
+            site,
+            patched,
+            span=span,
+            fixtures=fixtures,
+            allow_network=allow_network,
+            original=original,
+        )
     with tempfile.TemporaryDirectory(
         prefix="conduit-apply-recheck-", dir=str(scratch_temp_parent(root))
     ) as tmp:
+        t_copy = time.perf_counter()
         scratch = Path(tmp) / "tree"
         shutil.copytree(root, scratch, ignore=shutil.ignore_patterns(*_SCRATCH_IGNORE))
         target = scratch / site.path
-        if original is None:
-            try:
-                original = target.read_text(encoding="utf-8")
-            except OSError:
-                original = ""
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(patched, encoding="utf-8")
+        log.debug("recheck copy: %.3fs", time.perf_counter() - t_copy)
         return _breaks_listed(
             scratch,
             site,
@@ -69,6 +92,60 @@ def remaining_breaks(
             allow_network=allow_network,
             original=original,
         )
+
+
+def _remaining_breaks_scoped(
+    root: Path,
+    site: ImpactSite,
+    patched: str,
+    *,
+    span: tuple[int, int] | None,
+    fixtures: Path | None,
+    allow_network: bool,
+    original: str,
+) -> list[tuple[str, str]]:
+    """File-scoped recheck without copying the whole tree."""
+    rel = site.path.replace("\\", "/")
+    target = root / site.path
+    previous: str | None
+    try:
+        previous = target.read_text(encoding="utf-8")
+    except OSError:
+        previous = None
+    t_copy = time.perf_counter()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(patched, encoding="utf-8")
+    try:
+        with scratch_file_overlay(root, site.path, patched) as overlay:
+            log.debug("recheck copy: %.3fs", time.perf_counter() - t_copy)
+            token = _RECHECK_OPTS.set(
+                {
+                    "only_path": rel,
+                    "use_diff_cache": True,
+                    "overlay": overlay,
+                }
+            )
+            try:
+                # Pass the full tree (with the patch staged) so sibling reads and
+                # monkeypatched rechecks still see the rest of the consumer.
+                return _breaks_listed(
+                    root,
+                    site,
+                    span=span,
+                    fixtures=fixtures,
+                    allow_network=allow_network,
+                    original=original,
+                )
+            finally:
+                _RECHECK_OPTS.reset(token)
+    finally:
+        if previous is None:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        else:
+            target.write_text(previous, encoding="utf-8")
 
 
 def _breaks_listed(
@@ -85,13 +162,25 @@ def _breaks_listed(
 
     from conduit.outside_in.library_types import installed_version, types_from
 
+    opts = _RECHECK_OPTS.get() or {}
+    only_path = opts.get("only_path")
+    use_diff_cache = bool(opts.get("use_diff_cache"))
+    overlay: Path | None = opts.get("overlay")
     dep, pinned = site.dependency or "", site.from_version or ""
     typed = {dep: pinned} if dep and pinned and installed_version(dep) not in {"", pinned} else {}
+    only_rels = {only_path} if only_path else None
+    map_root = overlay if overlay is not None else root
+    t_map = time.perf_counter()
     with types_from(typed):
         # Pass the site's dependency so unclassified SDKs (no evidence pack) still
         # produce chains — including ast.Store monkeypatch targets — matching
         # ``conduit impact --dep``.
-        service_map, _blast = build_service_map(root, service=dep or None)
+        service_map, _blast = build_service_map(
+            map_root, service=dep or None, only_rels=only_rels
+        )
+    log.debug("recheck service map: %.3fs", time.perf_counter() - t_map)
+    only_paths = {only_path} if only_path else None
+    t_impacts = time.perf_counter()
     impacts, _diffed, _notes = collect_impacts(
         root,
         service_map,
@@ -100,7 +189,10 @@ def _breaks_listed(
         to_version=site.to_version or None,
         from_version=site.from_version or None,
         allow_network=allow_network,
+        only_paths=only_paths,
+        use_diff_cache=use_diff_cache,
     )
+    log.debug("recheck collect_impacts: %.3fs", time.perf_counter() - t_impacts)
     want_path = site.path.replace("\\", "/")
     want_expr = (site.expr or "").strip()
     found: list[tuple[str, str]] = []
