@@ -382,17 +382,50 @@ def _container_response_use(chain: Chain, change: ApiChange) -> bool:
 
     Attribute-only reads (``.body``) are not enough on their own for a
     container→object shape change: the break is losing ``[0]`` / ``["k"]``.
+    An attribute-first path (``.items[0]``, ``.data``) whose first attribute is
+    a known public name of the new return type is the rewritten form, not a
+    remaining container use. A first attribute outside that set still breaks.
+    When the new attributes are unknown, keep dict-old sites as container uses;
+    list-old attribute-first reads are not (a list never had attributes).
     """
     fields = [field for field in chain.response_fields if field]
     if not fields:
         return False
-    if any(field.startswith("[") or "[" in field for field in fields):
-        return True
-    # Dict-style attribute paths still count when the old return was mapping-like
-    # and the site used mapping access recorded without brackets (rare).
-    if (change.old or "") == "dict":
-        return True
+    known = _top_level_attributes(change.attributes)
+    for field in fields:
+        if field.startswith("["):
+            return True
+        if field.startswith("."):
+            first = _first_attribute_name(field)
+            if known:
+                if first and first not in known:
+                    return True
+                continue
+            if (change.old or "") == "dict":
+                return True
+            continue
+        if "[" in field:
+            return True
     return False
+
+
+def _top_level_attributes(names: tuple[str, ...]) -> set[str]:
+    """Top-level public names from structured return attributes (drop nested paths)."""
+    found: set[str] = set()
+    for item in names or ():
+        name = (item or "").split("[", 1)[0].split(".", 1)[0].strip()
+        if name:
+            found.add(name)
+    return found
+
+
+def _first_attribute_name(field: str) -> str:
+    """``'.items[0]'`` / ``'.generations[0].text'`` → ``items`` / ``generations``."""
+    if not field.startswith("."):
+        return ""
+    rest = field[1:]
+    name = rest.split("[", 1)[0].split(".", 1)[0]
+    return name
 
 
 def _with_return_classes(
