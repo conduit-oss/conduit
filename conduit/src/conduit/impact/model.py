@@ -20,6 +20,8 @@ class ApiChange:
     service: str = ""
     #: Public names from the old wheel when ``symbol`` is the defining path.
     aliases: tuple[str, ...] = ()
+    #: Public attribute names of the new return type (``response_shape`` only).
+    attributes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
