@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,43 @@ from conduit.outside_in.model import Chain, ServiceMap
 
 if TYPE_CHECKING:
     from conduit.feeds.model import FeedHit
+
+
+#: Cache of resolved wheel/surface diffs for one apply run.
+#: Key: ``(dependency, from_version, to_version, fixtures dir)``.
+_RELEASE_DIFF_CACHE: dict[tuple[str, str, str, str], "ReleaseDiff"] = {}
+
+
+def clear_release_diff_cache() -> None:
+    """Drop cached release diffs (call at the start of each apply run)."""
+    _RELEASE_DIFF_CACHE.clear()
+
+
+def release_diff_cache_key(
+    dependency: str,
+    from_version: str,
+    to_version: str,
+    fixtures: Path | None,
+) -> tuple[str, str, str, str]:
+    fix = ""
+    if fixtures is not None:
+        try:
+            fix = str(fixtures.resolve())
+        except OSError:
+            fix = str(fixtures)
+    return ((dependency or "").lower(), from_version or "", to_version or "", fix)
+
+
+@dataclass
+class ReleaseDiff:
+    """Cacheable surface comparison for one dependency version pair."""
+
+    package: str
+    from_version: str
+    to_version: str
+    changes: "_ChangeList"
+    compared: bool
+    note: str
 
 
 def service_pins(root: Path, *, only: set[str] | None = None) -> dict[str, str]:
@@ -68,6 +106,8 @@ def collect_impacts(
     from_version: str | None = None,
     hits: list[FeedHit] | None = None,
     allow_network: bool = False,
+    only_paths: set[str] | frozenset[str] | None = None,
+    use_diff_cache: bool = False,
 ) -> tuple[list[Impact], set[str], list[str]]:
     """Return ``(impacts, diffed_packages, notes)``.
 
@@ -77,6 +117,10 @@ def collect_impacts(
 
     ``notes`` is set when the repo pin (or ``--from``) was not compared.
     That is not the same as a diff that hit no call sites.
+
+    ``only_paths`` limits chain matching to those relative paths (file-scoped
+    recheck). ``use_diff_cache`` reuses a prepared release diff across rechecks
+    in one apply run when ``dep`` / from / to are fixed.
     """
     index = _load_index(fixtures)
     explicit = bool(dep)
@@ -112,7 +156,7 @@ def collect_impacts(
         )
         if version_note and version_note not in notes:
             notes.append(version_note)
-        changes, compared, compare_note = _changes_for(
+        prepared = prepare_release_diff(
             package,
             service_id,
             entry,
@@ -123,72 +167,169 @@ def collect_impacts(
             allow_network=allow_network,
             skip_versioned=bool(version_note),
             explicit=explicit,
+            use_cache=use_diff_cache and explicit and bool(resolved_from and resolved_to),
         )
-        for line in (compare_note or "").splitlines():
+        for line in (prepared.note or "").splitlines():
             if line and line not in notes:
                 notes.append(line)
-        if compared:
+        if prepared.compared:
             diffed.add(package.lower())
-        version_changes = [item for item in changes if item.source != "webhook" and not _is_rest(item)]
-        webhook_changes = [item for item in changes if item.source == "webhook"]
-        rest_changes = [item for item in changes if _is_rest(item)]
-        if not resolved_to or resolved_to == resolved_from:
-            version_changes = []
-        if version_changes and resolved_to and resolved_to != resolved_from:
-            impacts.extend(
-                _with_candidates(
-                    intersect(
-                        version_changes,
-                        (*service_map.chains, *_import_chains(service_map)),
-                        dependency=package,
-                        from_version=resolved_from,
-                        to_version=resolved_to,
-                        return_classes=getattr(changes, "return_classes", None),
-                        surviving=getattr(changes, "surviving", None),
-                        methods=getattr(changes, "methods", None),
-                    ),
-                    getattr(changes, "added_signatures", None) or {},
-                    added_params=getattr(changes, "added_params", None) or {},
-                    before_params=getattr(changes, "before_params", None) or {},
-                    stub_hints=getattr(changes, "stub_hints", None) or {},
-                    old_return_kinds=getattr(changes, "old_return_kinds", None) or {},
-                    new_return_kinds=getattr(changes, "new_return_kinds", None) or {},
-                    return_attrs=getattr(changes, "return_attrs", None) or {},
-                    surviving=getattr(changes, "surviving", None),
-                    gone_modules=getattr(changes, "gone_modules", None),
-                )
+        impacts.extend(
+            scan_impacts(
+                prepared,
+                service_map,
+                entry=entry,
+                only_paths=only_paths,
             )
-        if rest_changes:
-            impacts.extend(
+        )
+    return impacts, diffed, notes
+
+
+def prepare_release_diff(
+    package: str,
+    service_id: str,
+    entry: dict,
+    fixtures: Path | None,
+    *,
+    from_version: str,
+    to_version: str,
+    service_map: ServiceMap,
+    allow_network: bool,
+    skip_versioned: bool,
+    explicit: bool,
+    use_cache: bool = False,
+) -> ReleaseDiff:
+    """Resolve wheels / surfaces and diff them once (optionally cached)."""
+    key = release_diff_cache_key(package, from_version, to_version, fixtures)
+    if use_cache and key in _RELEASE_DIFF_CACHE:
+        return _RELEASE_DIFF_CACHE[key]
+    changes, compared, note = _changes_for(
+        package,
+        service_id,
+        entry,
+        fixtures,
+        from_version=from_version,
+        to_version=to_version,
+        service_map=service_map,
+        allow_network=allow_network,
+        skip_versioned=skip_versioned,
+        explicit=explicit,
+    )
+    prepared = ReleaseDiff(
+        package=package,
+        from_version=from_version,
+        to_version=to_version,
+        changes=changes,
+        compared=compared,
+        note=note,
+    )
+    if use_cache and from_version and to_version:
+        _RELEASE_DIFF_CACHE[key] = prepared
+    return prepared
+
+
+def scan_impacts(
+    prepared: ReleaseDiff,
+    service_map: ServiceMap,
+    *,
+    entry: dict | None = None,
+    only_paths: set[str] | frozenset[str] | None = None,
+) -> list[Impact]:
+    """Match a prepared release diff against call chains (optionally one file)."""
+    changes = prepared.changes
+    package = prepared.package
+    resolved_from = prepared.from_version
+    resolved_to = prepared.to_version
+    chains = _chains_for_scan(service_map, only_paths)
+    import_chains = _import_chains_for_scan(service_map, only_paths)
+    impacts: list[Impact] = []
+    version_changes = [item for item in changes if item.source != "webhook" and not _is_rest(item)]
+    webhook_changes = [item for item in changes if item.source == "webhook"]
+    rest_changes = [item for item in changes if _is_rest(item)]
+    if not resolved_to or resolved_to == resolved_from:
+        version_changes = []
+    if version_changes and resolved_to and resolved_to != resolved_from:
+        impacts.extend(
+            _with_candidates(
                 intersect(
-                    rest_changes,
-                    service_map.chains,
+                    version_changes,
+                    (*chains, *import_chains),
                     dependency=package,
-                    from_version=resolved_from,
-                    to_version=resolved_to or "latest",
-                )
-            )
-        if resolved_from and resolved_to and resolved_to != resolved_from:
-            impacts.extend(
-                _version_gate_impacts(
-                    service_map.chains,
-                    package=package,
                     from_version=resolved_from,
                     to_version=resolved_to,
-                )
+                    return_classes=getattr(changes, "return_classes", None),
+                    surviving=getattr(changes, "surviving", None),
+                    methods=getattr(changes, "methods", None),
+                ),
+                getattr(changes, "added_signatures", None) or {},
+                added_params=getattr(changes, "added_params", None) or {},
+                before_params=getattr(changes, "before_params", None) or {},
+                stub_hints=getattr(changes, "stub_hints", None) or {},
+                old_return_kinds=getattr(changes, "old_return_kinds", None) or {},
+                new_return_kinds=getattr(changes, "new_return_kinds", None) or {},
+                return_attrs=getattr(changes, "return_attrs", None) or {},
+                surviving=getattr(changes, "surviving", None),
+                gone_modules=getattr(changes, "gone_modules", None),
             )
-        if webhook_changes:
-            hook_from, hook_to = _webhook_versions(entry)
-            impacts.extend(
-                intersect(
-                    webhook_changes,
-                    service_map.chains,
-                    dependency=package,
-                    from_version=hook_from,
-                    to_version=hook_to,
-                )
+        )
+    if rest_changes:
+        impacts.extend(
+            intersect(
+                rest_changes,
+                chains,
+                dependency=package,
+                from_version=resolved_from,
+                to_version=resolved_to or "latest",
             )
-    return impacts, diffed, notes
+        )
+    if resolved_from and resolved_to and resolved_to != resolved_from:
+        impacts.extend(
+            _version_gate_impacts(
+                chains,
+                package=package,
+                from_version=resolved_from,
+                to_version=resolved_to,
+            )
+        )
+    if webhook_changes:
+        hook_from, hook_to = _webhook_versions(entry or {})
+        impacts.extend(
+            intersect(
+                webhook_changes,
+                chains,
+                dependency=package,
+                from_version=hook_from,
+                to_version=hook_to,
+            )
+        )
+    return impacts
+
+
+def _norm_path(path: str) -> str:
+    return path.replace("\\", "/")
+
+
+def _chains_for_scan(
+    service_map: ServiceMap,
+    only_paths: set[str] | frozenset[str] | None,
+) -> tuple[Chain, ...] | list[Chain]:
+    if not only_paths:
+        return service_map.chains
+    wanted = {_norm_path(path) for path in only_paths}
+    return tuple(
+        chain for chain in service_map.chains if _norm_path(chain.call_rel) in wanted
+    )
+
+
+def _import_chains_for_scan(
+    service_map: ServiceMap,
+    only_paths: set[str] | frozenset[str] | None,
+) -> list[Chain]:
+    chains = _import_chains(service_map)
+    if not only_paths:
+        return chains
+    wanted = {_norm_path(path) for path in only_paths}
+    return [chain for chain in chains if _norm_path(chain.call_rel) in wanted]
 
 
 def _import_chains(service_map: ServiceMap) -> list[Chain]:

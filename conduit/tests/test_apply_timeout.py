@@ -111,6 +111,7 @@ def test_timeout_keeps_partial_rewrite_and_reports_status(
     assert "old_call(2)" in (root / "other.py").read_text(encoding="utf-8")
     by_path = {item.site.path: item for item in report.results}
     assert by_path["work.py"].status == SiteStatus.FIXED_NOT_COVERED
-    assert "time limit" in (by_path["work.py"].why or "")
+    assert "apply budget exhausted" in (by_path["work.py"].why or "")
     assert by_path["other.py"].status == SiteStatus.SKIPPED
+    assert by_path["other.py"].why == "skipped: apply budget exhausted"
     assert len(report.results) == 2
