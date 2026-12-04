@@ -187,16 +187,41 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
             )
     old_values = _module_values(old_index)
     callable_names = set(before) | set(after)
+    # Value surface for moves: same leaf under another public path is not a removal.
+    value_surface = set(new_public) | set(new_values)
+    by_relative, by_leaf = _public_suffix_index(value_surface)
     for name in sorted(old_values - new_values):
         if name in callable_names or name in new_public:
             continue
+        dest = _unique_relative_leaf_dest(name, value_surface, by_relative=by_relative)
+        if dest:
+            changes.append(
+                ApiChange(
+                    kind="moved",
+                    symbol=name,
+                    old=name,
+                    new=dest,
+                    detail=f"{_short(name)} moved to {dest}",
+                    confidence="high",
+                    source="wheel",
+                )
+            )
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        leaf_hits = [item for item in by_leaf.get(leaf, ()) if item != name]
+        detail = f"{_short(name)} removed"
+        if not leaf_hits:
+            detail = (
+                f"{detail}; no replacement in the new wheel "
+                "(use the stdlib or remove the call)"
+            )
         changes.append(
             ApiChange(
                 kind="removed",
                 symbol=name,
                 old=name,
                 new="",
-                detail=f"{_short(name)} removed",
+                detail=detail,
                 confidence="high",
                 source="wheel",
             )
@@ -2472,10 +2497,17 @@ def _module_values(mods: dict[str, _Mod]) -> set[str]:
     Functions and classes are already in the callable surface. Names that
     start with ``_`` are not part of that surface.
 
+    Public re-exports of those values (``from ._constants import HUMAN as HUMAN``,
+    or ``from m import X``, listed in ``__all__`` when present) are part of the
+    consumer-facing constant set, resolved against this wheel's own modules.
+    Without that, a removed re-export is only visible as a private defining
+    path and never matches ``pkg.HUMAN`` reads.
+
     Public submodules themselves (``pkg.sub``) are also part of the surface:
     ``import pkg.sub`` breaks when that file is gone, even with no attribute use.
     """
     found: set[str] = set()
+    assigned = _assigned_value_locals(mods)
     for mod in mods.values():
         defined = {name for name in mod.defined if _public(name.split(".")[-1])}
         for node in _module_level(mod.tree):
@@ -2492,8 +2524,69 @@ def _module_values(mods: dict[str, _Mod]) -> set[str]:
                 if not _public(target.id) or target.id in defined:
                     continue
                 found.add(f"{mod.name}.{target.id}")
+        # Public module re-exports of data names (not callables/classes).
+        if any(part.startswith("_") for part in mod.name.split(".") if part):
+            continue
+        allow = set(mod.exported) if mod.exported else None
+        for local in mod.bindings:
+            if not _public(local) or "." in local:
+                continue
+            if allow is not None and local not in allow:
+                continue
+            if _resolves_to_assigned_value(mods, mod.name, local, assigned):
+                found.add(f"{mod.name}.{local}")
     found |= _public_modules(mods)
     return found
+
+
+def _assigned_value_locals(mods: dict[str, _Mod]) -> dict[str, set[str]]:
+    """Module → public names bound by assignment (not class/function defs)."""
+    found: dict[str, set[str]] = {}
+    for mod in mods.values():
+        defined = {name for name in mod.defined if "." not in name}
+        names: set[str] = set()
+        for node in _module_level(mod.tree):
+            targets: list[ast.AST] = []
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+            elif isinstance(node, ast.AnnAssign):
+                targets = [node.target]
+            elif isinstance(node, ast.AugAssign):
+                targets = [node.target]
+            for target in targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if not _public(target.id) or target.id in defined:
+                    continue
+                names.add(target.id)
+        if names:
+            found[mod.name] = names
+    return found
+
+
+def _resolves_to_assigned_value(
+    mods: dict[str, _Mod],
+    module: str,
+    name: str,
+    assigned: dict[str, set[str]],
+    stack: set[tuple[str, str]] | None = None,
+) -> bool:
+    """True when ``module.name`` follows imports to a module-level data assignment."""
+    key = (module, name)
+    seen = stack if stack is not None else set()
+    if key in seen or module not in mods:
+        return False
+    seen.add(key)
+    mod = mods[module]
+    if name in assigned.get(module, ()):
+        return True
+    if name in mod.defined:
+        return False
+    target = mod.bindings.get(name)
+    if not target or "." not in target:
+        return False
+    src_mod, _, src_name = target.rpartition(".")
+    return _resolves_to_assigned_value(mods, src_mod, src_name, assigned, seen)
 
 
 def _public_modules(mods: dict[str, _Mod]) -> set[str]:
