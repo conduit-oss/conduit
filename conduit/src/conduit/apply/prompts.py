@@ -67,6 +67,13 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
             "  attributes named in the release-diff / return_shape note when indexing the\n"
             "  result. Do not change call arguments unless a parameter was renamed or removed.\n"
         )
+    dependents = pack.release_diff.get("dependent_methods") if isinstance(pack.release_diff, dict) else None
+    if isinstance(dependents, list) and dependents:
+        system += (
+            "- dependent_methods lists methods other files call on the value this assignment\n"
+            "  stores; assign an owner that exposes them (see dependent_method_owners), not a\n"
+            "  bare client that lacks those methods.\n"
+        )
     if is_import_span(pack.full_source, pack.function_start_line, pack.function_end_line):
         system += (
             "- This site is an import statement: function_source must contain ONLY the\n"
