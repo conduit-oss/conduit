@@ -29,13 +29,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from conduit.apply.scratch import _SCRATCH_IGNORE, scratch_temp_parent
 from conduit.apply.testmap import LineHitMap, collecting, python_sources
 
 FAILING = ("failed", "error")
 #: Shell / OS exit codes when the test command never started.
 _SPAWN_EXIT = frozenset({126, 127})
 _SUMMARY = re.compile(r"^(FAILED|ERROR) (\S+)(?: - .*)?$", re.M)
-_SCRATCH_IGNORE = (".git", ".venv", "venv", "__pycache__", ".pytest_cache", "node_modules")
 
 
 def command_could_not_run(
@@ -369,7 +369,9 @@ def record_baseline(
     leave an empty map and apply falls back to the full suite.
     """
     hits = LineHitMap()
-    with tempfile.TemporaryDirectory(prefix="conduit-baseline-") as tmp:
+    with tempfile.TemporaryDirectory(
+        prefix="conduit-baseline-", dir=str(scratch_temp_parent(root))
+    ) as tmp:
         if ref:
             tree = base_tree(root, ref, Path(tmp))
         else:

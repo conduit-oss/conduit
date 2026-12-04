@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from conduit.apply.models import ImpactSite
+from conduit.apply.scratch import _SCRATCH_IGNORE, scratch_temp_parent
 
 
 def site_cleared_by_impact(
@@ -47,20 +48,11 @@ def remaining_breaks(
     still counts if it shares the original expression (or line when expression
     is empty), so callers without a span keep the older whole-file check.
     """
-    with tempfile.TemporaryDirectory(prefix="conduit-apply-recheck-") as tmp:
+    with tempfile.TemporaryDirectory(
+        prefix="conduit-apply-recheck-", dir=str(scratch_temp_parent(root))
+    ) as tmp:
         scratch = Path(tmp) / "tree"
-        shutil.copytree(
-            root,
-            scratch,
-            ignore=shutil.ignore_patterns(
-                ".git",
-                ".venv",
-                "venv",
-                "__pycache__",
-                ".pytest_cache",
-                "node_modules",
-            ),
-        )
+        shutil.copytree(root, scratch, ignore=shutil.ignore_patterns(*_SCRATCH_IGNORE))
         target = scratch / site.path
         if original is None:
             try:
