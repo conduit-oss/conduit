@@ -48,6 +48,9 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "- Do not invent enum-style class attributes (Type.NAME / Type.name) on a type the\n"
         "  caller did not use. Prefer omitting a new optional parameter over guessing a\n"
         "  member that is not a public class attribute of the target SDK.\n"
+        "- When release-diff / candidates name a replacement for a removed exception class,\n"
+        "  catch that type (import it); do not widen the handler to bare Exception or\n"
+        "  BaseException, and do not drop the name without using the replacement.\n"
         )
     shape = pack.release_diff.get("return_shape") if isinstance(pack.release_diff, dict) else None
     if isinstance(shape, dict) and shape.get("attributes"):
