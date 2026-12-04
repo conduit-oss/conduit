@@ -33,13 +33,10 @@ if TYPE_CHECKING:
     from conduit.feeds.model import FeedHit
 
 
-#: Cache of resolved wheel/surface diffs for one apply run.
-#: Key: ``(dependency, from_version, to_version, fixtures dir)``.
 _RELEASE_DIFF_CACHE: dict[tuple[str, str, str, str], "ReleaseDiff"] = {}
 
 
 def clear_release_diff_cache() -> None:
-    """Drop cached release diffs (call at the start of each apply run)."""
     _RELEASE_DIFF_CACHE.clear()
 
 
@@ -60,7 +57,6 @@ def release_diff_cache_key(
 
 @dataclass
 class ReleaseDiff:
-    """Cacheable surface comparison for one dependency version pair."""
 
     package: str
     from_version: str
@@ -109,19 +105,6 @@ def collect_impacts(
     only_paths: set[str] | frozenset[str] | None = None,
     use_diff_cache: bool = False,
 ) -> tuple[list[Impact], set[str], list[str]]:
-    """Return ``(impacts, diffed_packages, notes)``.
-
-    ``diffed_packages`` is every client whose two surfaces were actually
-    compared, including a diff that hit no call sites. Watch uses that to
-    avoid a bare "new version" notice when the lines did not change.
-
-    ``notes`` is set when the repo pin (or ``--from``) was not compared.
-    That is not the same as a diff that hit no call sites.
-
-    ``only_paths`` limits chain matching to those relative paths (file-scoped
-    recheck). ``use_diff_cache`` reuses a prepared release diff across rechecks
-    in one apply run when ``dep`` / from / to are fixed.
-    """
     index = _load_index(fixtures)
     explicit = bool(dep)
     targets = _targets(service_map, dep, root=root)
@@ -199,7 +182,6 @@ def prepare_release_diff(
     explicit: bool,
     use_cache: bool = False,
 ) -> ReleaseDiff:
-    """Resolve wheels / surfaces and diff them once (optionally cached)."""
     key = release_diff_cache_key(package, from_version, to_version, fixtures)
     if use_cache and key in _RELEASE_DIFF_CACHE:
         return _RELEASE_DIFF_CACHE[key]
@@ -235,7 +217,6 @@ def scan_impacts(
     entry: dict | None = None,
     only_paths: set[str] | frozenset[str] | None = None,
 ) -> list[Impact]:
-    """Match a prepared release diff against call chains (optionally one file)."""
     changes = prepared.changes
     package = prepared.package
     resolved_from = prepared.from_version
@@ -333,13 +314,6 @@ def _import_chains_for_scan(
 
 
 def _import_chains(service_map: ServiceMap) -> list[Chain]:
-    """Import lines as sites, so a removed name or submodule flags its import.
-
-    ``from pkg import Name`` (``_alias``) and ``import pkg.sub`` / ``import pkg.sub as x``
-    (``_import``) both become sites. A bare top-level ``import pkg`` is included
-    only when the entry symbol is that package; submodule removals match the
-    dotted symbol recorded for ``import pkg.sub``.
-    """
     return [
         Chain(
             service=entry.service,
@@ -386,8 +360,6 @@ def _targets(
         seen.add(package.lower())
         found.append((package, chain.service))
     if wanted and not found:
-        # Evidence is a hint. An explicit --dep still runs even when the
-        # wheel shows no I/O — call sites come from the focused service map.
         if wanted_spec is not None and not wanted_spec.family:
             found.append((wanted_spec.package, wanted_spec.service_id))
         else:
@@ -563,8 +535,6 @@ def _changes_for(
                 old_wheel = _download_wheel(package, from_version)
             if new_wheel is None and allow_network:
                 new_wheel = _download_wheel(package, to_version)
-            # Metapackage shims (re-export only) compare their Requires-Dist
-            # implementation wheel; diffing two empty shims hides real removals.
             old_wheel = _implementation_wheel(
                 old_wheel, fixtures=fixtures, allow_network=allow_network
             )
@@ -740,7 +710,6 @@ def _with_candidates(
             out.append(item)
             continue
         removed = item.symbol or item.old or item.change
-        # Names under a wholly removed submodule: leaf equals only (or empty).
         if under_removed_module(removed, gone):
             cands = pick_leaf_candidates(
                 removed,
@@ -787,7 +756,6 @@ def _return_shape_for_candidate(
     new_kinds: dict[str, str],
     attrs_map: dict[str, tuple[str, ...]],
 ) -> dict[str, object] | None:
-    """Container→typed note when the top replacement returns a different shape."""
     if not removed_symbol or not candidates:
         return None
     old_kind = _lookup_kind(removed_symbol, old_kinds)
@@ -799,7 +767,6 @@ def _return_shape_for_candidate(
         return None
     fields = list(attrs_map.get(top) or ())
     if not fields:
-        # Defining-path keys may differ from the published candidate display.
         for key, values in attrs_map.items():
             if key.endswith("." + top.rsplit(".", 1)[-1]) or top.endswith(key):
                 fields = list(values)
@@ -1052,12 +1019,6 @@ def _download_wheel(
     follow_shim: bool = True,
     _seen: frozenset[str] | None = None,
 ) -> Path | None:
-    """Fetch one wheel from PyPI. Skips files larger than ``max_bytes``.
-
-    When the named distribution is a re-export shim, follow ``Requires-Dist``
-    to the same-version implementation wheel. The on-disk cache key is that
-    implementation filename, not the shim's.
-    """
     if not package or not version:
         return None
     import tempfile
@@ -1088,9 +1049,6 @@ def _download_wheel(
     dest = Path(tempfile.gettempdir()) / "conduit-wheels" / filename
     if not dest.is_file():
         dest.parent.mkdir(parents=True, exist_ok=True)
-        # Write to a private temp path then replace, so a concurrent reader never
-        # sees a partial wheel and a failed fetch never deletes another process's
-        # completed download.
         fd, tmp_name = tempfile.mkstemp(prefix=f".{package}-", suffix=".whl", dir=dest.parent)
         tmp_path = Path(tmp_name)
         try:
@@ -1129,12 +1087,6 @@ def _implementation_wheel(
     max_bytes: int = 32_000_000,
     _seen: frozenset[str] | None = None,
 ) -> Path | None:
-    """Replace a re-export shim with its ``Requires-Dist`` implementation wheel.
-
-    A shim has no public import package of its own (only star-reexports). The
-    real API lives on a pinned dependency at the same version. Non-shim wheels
-    are returned unchanged so ordinary packages never trigger an extra download.
-    """
     if wheel is None:
         return None
     if not _is_shim_wheel(wheel):
@@ -1149,7 +1101,6 @@ def _implementation_wheel(
     pins = closed_pins(read_wheel_metadata(wheel))
     if not pins:
         return wheel
-    # Prefer the pin that matches the shim's own version (common metapackage shape).
     ordered = [item for item in pins if version and item[1] == version]
     ordered.extend(item for item in pins if item not in ordered)
     search_dirs: list[Path] = []
@@ -1184,7 +1135,6 @@ def _implementation_wheel(
 
 
 def _is_shim_wheel(wheel: Path) -> bool:
-    """True when the wheel defines no public import package (re-export only)."""
     if not wheel.is_file() or wheel.suffix != ".whl":
         return False
     from conduit.impact.api import load_api

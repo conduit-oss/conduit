@@ -1,17 +1,3 @@
-"""Static public-API inventory of an installed target SDK.
-
-Before a fix prompt, ``build_allowlist`` walks the installed package with
-``importlib.util.find_spec`` + AST (no package code executed). ``build_inventory``
-then trims that surface to names related to the call site (hard cap ~30 names /
-~600 tokens) for the propose prompt. After a rewrite, ``unknown_sdk_imports``
-checks every import from that package against the full allowlist; misses become
-feedback with ``difflib`` suggestions and count as the apply ``imports`` failure
-stage once retries are exhausted.
-
-When the package is not installed, both lists are empty and callers keep
-existing behaviour (no prompt section, no import gate).
-"""
-
 from __future__ import annotations
 
 import ast
@@ -24,15 +10,10 @@ from pathlib import Path
 
 from conduit.impact.candidates import symbol_tokens
 
-#: Hard cap for names shown in the propose prompt.
 MAX_INVENTORY = 30
-#: Approximate token budget for the prompt inventory line (~4 chars/token).
 MAX_INVENTORY_TOKENS = 600
-#: How many near-miss suggestions to list per unknown name.
 _MAX_SUGGESTIONS = 3
-#: Distinctive stage token for needs-human / eval bucketing (import failures).
 IMPORTS_STAGE = "imports"
-#: Phrase included in feedback and final errors so retries and reports match.
 IMPORTS_FAILURE = f"{IMPORTS_STAGE}: unknown names from"
 
 _IMPORT_FROM = re.compile(
@@ -42,7 +23,6 @@ _IMPORT = re.compile(r"^\s*import\s+([\w.,\s]+)$", re.MULTILINE)
 
 
 def package_root(dependency: str) -> str:
-    """Import root for a distribution name (``example-sdk`` → ``example_sdk``)."""
     return (dependency or "").strip().lower().replace("-", "_")
 
 
@@ -51,11 +31,6 @@ def build_allowlist(
     *,
     search_path: Iterable[str | Path] | None = None,
 ) -> list[str]:
-    """Full public surface of the installed SDK (modules / classes / functions / constants).
-
-    Respects ``__all__`` when present and skips ``_private``. Returns ``[]`` when
-    the package cannot be found. Intended for the import gate, not the prompt.
-    """
     top = package_root(dependency)
     if not top or not top.isidentifier():
         return []
@@ -75,12 +50,6 @@ def build_inventory(
     search_path: Iterable[str | Path] | None = None,
     allowlist: Iterable[str] | None = None,
 ) -> list[str]:
-    """Per-site trimmed inventory for the propose prompt.
-
-    Keeps names the file already imports from the SDK, the old call's module
-    path / attributes, and target-SDK names in the same submodule or fuzzy-
-    matched to those references. Hard-capped by ``limit`` and ``max_tokens``.
-    """
     top = package_root(dependency)
     if not top or not top.isidentifier():
         return []
@@ -95,7 +64,6 @@ def build_inventory(
 
 
 def format_inventory_line(inventory: Iterable[str]) -> str:
-    """One-line prompt fragment; empty string when there is nothing to show."""
     names = [item for item in inventory if item]
     if not names:
         return ""
@@ -103,7 +71,6 @@ def format_inventory_line(inventory: Iterable[str]) -> str:
 
 
 def inventory_token_estimate(inventory: Iterable[str]) -> int:
-    """Rough token cost of the inventory line (charged at most once per site)."""
     line = format_inventory_line(inventory)
     if not line:
         return 0
@@ -115,10 +82,6 @@ def unknown_sdk_imports(
     dependency: str,
     allowlist: Iterable[str],
 ) -> list[str]:
-    """Dotted names imported from the target SDK that are not in ``allowlist``.
-
-    Empty ``allowlist`` means the gate is off (package missing): always ``[]``.
-    """
     names = {item for item in allowlist if item}
     top = package_root(dependency)
     if not names or not top:
@@ -149,11 +112,6 @@ def unknown_sdk_imports(
                     add(module)
                     continue
                 dotted = f"{module}.{alias.name}" if module else alias.name
-                # Accept the fully-qualified name, or the bare leaf when the
-                # allowlist listed it that way. The package-root shortcut
-                # (``acmesdk.X`` for ``from acmesdk import X``) is ``dotted``
-                # when ``module == top``; do not accept a root re-export as cover
-                # for a submodule import like ``from acmesdk.errors import X``.
                 if dotted in names or alias.name in names:
                     continue
                 add(dotted)
@@ -167,12 +125,10 @@ def import_feedback(
     dependency: str,
     allowlist: Iterable[str] | None = None,
 ) -> str:
-    """Retry / needs-human text listing bad names and nearest inventory matches."""
     top = package_root(dependency) or dependency or "the target SDK"
     pool = [item for item in inventory if item]
     allow_set = {item for item in allowlist if item} if allowlist else set()
     if allowlist:
-        # Prefer prompt inventory, then fill from the full allowlist for suggestions.
         extra = [item for item in allowlist if item and item not in pool]
         pool = pool + extra
     pool_set = set(pool)
@@ -183,7 +139,6 @@ def import_feedback(
     for name in unknown:
         leaf = name.rsplit(".", 1)[-1]
         public = f"{top}.{leaf}" if top and leaf and "." in name else ""
-        # Private submodule import when the same leaf is a public re-export.
         if (
             public
             and _path_has_private_segment(name)
@@ -226,7 +181,6 @@ def _path_has_private_segment(name: str) -> bool:
 
 
 def is_imports_failure(text: str) -> bool:
-    """True when ``text`` is this gate's imports-stage failure (or a load ImportError)."""
     if not text:
         return False
     if IMPORTS_FAILURE in text or f"({IMPORTS_STAGE} stage)" in text:
@@ -242,7 +196,6 @@ def _belongs(module: str, top: str) -> bool:
 
 
 def _hints_from_imports(file_imports: str, top: str) -> list[str]:
-    """Dotted SDK names referenced by the file's existing import lines."""
     if not file_imports or not top:
         return []
     out: list[str] = []
@@ -267,7 +220,6 @@ def _hints_from_imports(file_imports: str, top: str) -> list[str]:
 def _package_sources(
     top: str, *, search_path: Iterable[str | Path] | None
 ) -> dict[str, str]:
-    """``dotted module -> source text`` for ``top`` and submodules, or ``{}``."""
     try:
         if search_path is None:
             spec = importlib.util.find_spec(top)
@@ -300,7 +252,6 @@ def _package_sources(
                 parts = list(rel.parts[:-1])
             else:
                 parts = list(rel.with_suffix("").parts)
-            # Skip private packages/modules (_internal, _helpers.py).
             if any(part.startswith("_") for part in parts):
                 continue
             dotted = ".".join([top, *parts]) if parts else top
@@ -361,7 +312,6 @@ def _keep(name: str, exported: tuple[str, ...] | None) -> bool:
 
 
 def _all_names(tree: ast.Module) -> tuple[str, ...] | None:
-    """``__all__`` string entries when assigned at module level; else ``None``."""
     for node in _module_body(tree):
         if not isinstance(node, ast.Assign):
             continue
@@ -395,10 +345,8 @@ def _select_related(
     limit: int,
     max_tokens: int,
 ) -> list[str]:
-    """Keep only names tied to the site's modules / attributes; cap size and tokens."""
     hints = [item.strip() for item in related if item and str(item).strip()]
     if not hints:
-        # No site signal: omit the prompt section rather than dumping the SDK.
         return []
 
     modules: set[str] = {top}
@@ -412,13 +360,11 @@ def _select_related(
         if not parts:
             continue
         leaves.add(parts[-1])
-        # Module path prefixes (acmekit.client.Client -> acmekit, acmekit.client).
         if _belongs(parts[0], top) or parts[0] == top:
             for depth in range(1, len(parts) + 1):
                 prefix = ".".join(parts[:depth])
                 if prefix in names or any(item.startswith(prefix + ".") for item in names):
                     modules.add(prefix)
-                # Parent modules of a symbol path.
                 if depth < len(parts):
                     modules.add(prefix)
         elif len(parts) == 1:
@@ -436,7 +382,6 @@ def _select_related(
     used_tokens = 0
     overhead = len("target_sdk_inventory: ")
     for _score, _depth, name in scored:
-        # +2 for ", " separators after the first name.
         extra = len(name) + (2 if out else 0)
         estimate = (overhead + used_tokens + extra + 3) // 4
         if len(out) >= max(0, limit) or estimate > max_tokens:
@@ -455,25 +400,21 @@ def _relatedness(
     exact: set[str],
     hint_tokens: set[str],
 ) -> int:
-    """Higher is more relevant; 0 means drop from the prompt inventory."""
     if name in exact:
         return 100
     leaf = name.rsplit(".", 1)[-1]
     score = 0
-    # Same submodule / module path the site references.
     for module in modules:
         if name == module:
             score = max(score, 80)
         elif name.startswith(module + "."):
             rest = name[len(module) + 1 :]
-            # Direct child of a referenced module beats deep unrelated cousins.
             score = max(score, 70 if "." not in rest else 50)
         elif module.startswith(name + ".") and _belongs(name, top):
             score = max(score, 60)
     if leaf in leaves:
         score = max(score, 65)
     elif leaves:
-        # Fuzzy leaf match (old_call ~ send is weak; Client ~ ClientX is strong).
         for target in leaves:
             ratio = difflib.SequenceMatcher(None, leaf.lower(), target.lower()).ratio()
             if ratio >= 0.6:
@@ -482,7 +423,6 @@ def _relatedness(
     overlap = len(tokens & hint_tokens) if hint_tokens else 0
     if overlap:
         score = max(score, 20 + 5 * overlap)
-    # Always allow the package root when anything else matched.
     if name == top and score == 0 and (modules or leaves or exact):
         return 10
     return score

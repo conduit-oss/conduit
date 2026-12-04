@@ -51,8 +51,6 @@ def build_context_pack(root: Path, site: ImpactSite) -> ContextPack:
         shape = _response_shape_from_change(site)
     consumes = span_consumes_call_result(source, span[2], span[3])
     if shape:
-        # Nested paths (choices[0].message.content) only help sites that index the
-        # call result. Alias / pass-through / assignment sites must not see them.
         if not consumes:
             shape = _without_nested_attrs(shape)
             candidates = [_without_nested_candidate(item) for item in candidates]
@@ -131,14 +129,6 @@ def enclosing_function(
 
 
 def module_statement(source: str, line: int) -> tuple[str, str, int, int] | None:
-    """A module- or class-body statement spanning ``line``; name is empty.
-
-    Function bodies are owned by ``enclosing_function``. A class-body site
-    (annotation, assignment, field default) is a valid rewrite span — the
-    statement itself, or the whole class when the line is only the header.
-    Multi-line imports (``from pkg import (A, B)``) use the full statement
-    span via ``end_lineno``, not just the flagged line.
-    """
     tree = ast.parse(source)
     lines = source.splitlines(keepends=True)
     return _statement_at(tree.body, line, lines)
@@ -147,13 +137,6 @@ def module_statement(source: str, line: int) -> tuple[str, str, int, int] | None
 def class_body_field_span(
     source: str, line: int
 ) -> tuple[int, int, str, str] | None:
-    """Span of a class-body ``AnnAssign`` / ``Assign`` covering ``line``.
-
-    Returns ``(start_line, end_line, field_name, class_name)``. The end line
-    includes a multi-line default and a trailing comment on that last line
-    (both sit inside the statement's ``end_lineno``). Only NamedTuple,
-    dataclass, and TypedDict class bodies qualify.
-    """
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -204,7 +187,6 @@ def _assigned_name(stmt: ast.stmt) -> str:
 
 
 def is_import_span(source: str, start_line: int, end_line: int) -> bool:
-    """True when ``start_line``..``end_line`` is exactly one top-level import."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -294,7 +276,6 @@ def function_decorators(source: str, def_line: int) -> list[str]:
 
 
 def _response_shape_from_change(site: ImpactSite) -> dict:
-    """Build a return_shape note from a surviving ``response_shape`` impact."""
     import re
 
     fields: list[str] = []
@@ -328,12 +309,6 @@ def _without_nested_candidate(item: dict) -> dict:
 
 
 def span_consumes_call_result(source: str, start_line: int, end_line: int) -> bool:
-    """True when the original span indexes or attribute-reads a call result.
-
-    Alias lines without a call, bare ``return <call>`` pass-throughs, and
-    assignment targets (monkeypatch) are not consumers — nested return_shape
-    paths must not be required for them.
-    """
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -470,7 +445,6 @@ def name_uses(source: str, names: set[str], span: tuple[int, int]) -> list[dict]
 
 
 def assignment_storage_targets(source: str, line: int) -> list[dict[str, str]]:
-    """Storage sites on ``line``: ``{kind, key}`` for name / attr / subscript."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -514,12 +488,10 @@ def assignment_storage_targets(source: str, line: int) -> list[dict[str, str]]:
 
 
 def assignment_storage_keys(source: str, line: int) -> list[str]:
-    """Names, attributes, or string dict keys assigned on ``line``."""
     return [item["key"] for item in assignment_storage_targets(source, line)]
 
 
 def dependent_methods_on_stored(root: Path, keys: set[str]) -> list[str]:
-    """Methods called as ``*.K.method(...)`` or ``*[K].method(...)`` in the repo."""
     if not keys:
         return []
     found: set[str] = set()
@@ -551,11 +523,6 @@ def dependent_methods_on_stored(root: Path, keys: set[str]) -> list[str]:
 
 
 def candidate_owner_for_method(symbol: str, method: str) -> str:
-    """Owner path that exposes ``method`` for a candidate symbol, else empty.
-
-    ``pkg.Client().chat.completions.create`` → ``Client().chat.completions``.
-    A bare ``pkg.Client`` does not expose ``create``.
-    """
     sym = (symbol or "").strip()
     if not sym or not method or "." not in sym:
         return ""
@@ -576,7 +543,6 @@ def candidate_owner_for_method(symbol: str, method: str) -> str:
 def method_owners_from_candidates(
     candidates: list[dict], methods: list[str]
 ) -> list[dict[str, str]]:
-    """Rows naming which candidate owners expose each dependent method."""
     rows: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for method in methods:
@@ -596,7 +562,6 @@ def method_owners_from_candidates(
 def prefer_candidates_exposing_methods(
     candidates: list[dict], methods: list[str]
 ) -> list[dict]:
-    """Stable-reorder so candidates whose leaf is a dependent method come first."""
     if not candidates or not methods:
         return candidates
     wanted = set(methods)
@@ -605,8 +570,6 @@ def prefer_candidates_exposing_methods(
         symbol = str(item.get("symbol") or "")
         leaf = symbol.rsplit(".", 1)[-1].split("(", 1)[0]
         hit = 1 if leaf in wanted else 0
-        # Prefer longer owner paths among hits (Client().chat.completions.create
-        # over a same-leaf noise path).
         return (hit, hit * symbol.count("."))
 
     indexed = list(enumerate(candidates))
@@ -615,17 +578,14 @@ def prefer_candidates_exposing_methods(
 
 
 def normalize_store_expr(expr: str) -> str:
-    """Compare stored RHS paths ignoring package prefixes and Client()/client."""
     text = (expr or "").strip()
     if not text:
         return ""
-    # Drop a leading package. when the next segment looks like a type/ctor.
     parts = text.split(".")
     if len(parts) >= 2 and parts[0][:1].islower() and "(" not in parts[0]:
         nxt = parts[1].split("(", 1)[0]
         if nxt[:1].isupper() or parts[1].endswith("()"):
             text = ".".join(parts[1:])
-    # Client() and client compare equal at the root segment.
     chunks = text.split(".")
     if chunks:
         root = chunks[0]
@@ -638,7 +598,6 @@ def normalize_store_expr(expr: str) -> str:
 def stored_expr_exposes_method(
     expr: str, method: str, candidates: list[dict]
 ) -> bool:
-    """True when ``expr`` matches a candidate owner that exposes ``method``."""
     want = normalize_store_expr(expr)
     if not want or not method:
         return False

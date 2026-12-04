@@ -263,9 +263,6 @@ def _python_match(
     if change.kind == "response_shape":
         if not chain.kind.endswith("_response"):
             return None
-        # Index / key reads (``rows[0]``, ``resp["x"]``) break when a surviving
-        # callable's return is no longer a container. The method name itself is
-        # still exported, so matching must not treat survival as a miss.
         if not _container_response_use(chain, change):
             return None
         how = _method_match(
@@ -291,7 +288,6 @@ def _python_match(
         how = _method_match(chain.sdk_method, change.symbol, change, peers, return_classes, surviving, methods)
         return None if how is None else min_confidence(min_confidence(change.confidence, "medium"), chain.confidence)
     if chain.kind.endswith(("_alias", "_import")) and change.kind not in {"removed", "renamed"}:
-        # An import line only breaks when the imported name (or module) is gone.
         return None
     how = _method_match(
         chain.sdk_method, change.symbol, change, peers, return_classes, surviving, methods
@@ -321,16 +317,6 @@ def _method_match(
     *,
     allow_surviving: bool = False,
 ) -> str | None:
-    """Match a call to a diff symbol.
-
-    Exact means the call's resolved name is the defining path or a public
-    re-export, including after the wheel's return class is substituted
-    (``client.messages.create`` is ``Messages.create``). Otherwise the last
-    two parts (``ChatCompletion.create``) match when that pair is unique.
-    The bare last part (``create``) is never enough: too many methods share
-    it. A call whose name the new wheel still exports is not that pair,
-    unless ``allow_surviving`` (return-shape changes on a method that remains).
-    """
     if not sdk_method or not symbol or sdk_method == "webhook":
         return None
     candidates = _with_return_classes(
@@ -348,15 +334,6 @@ def _method_match(
         and any(candidate.startswith(symbol + ".") for candidate in candidates)
         and not any(peer.symbol in candidates for peer in peers)
     ):
-        # Attribute / method use through a removed name: a class
-        # (``Removed.method``), module-level value (``pkg.util.logger.setLevel``),
-        # or gone submodule (``pkg.util.log_info``). More specific peer removals
-        # that exactly equal the call still win via the check above.
-        # Stub-replaced constructors (``pkg.Index`` raise-only) are not deleted
-        # types when a same-named class still exports members elsewhere — those
-        # receivers belong to the relocated class, not the stub removal.
-        # ``_same_named_class_survives`` only matches PascalCase class leaves,
-        # so lowercase submodule chains stay a pair.
         leaf = symbol.rsplit(".", 1)[-1]
         if not _same_named_class_survives(leaf, surviving or set(), exclude=symbol):
             return "pair"
@@ -378,16 +355,6 @@ def _method_match(
 
 
 def _container_response_use(chain: Chain, change: ApiChange) -> bool:
-    """True when the site indexes or keys into a former mapping / sequence return.
-
-    Attribute-only reads (``.body``) are not enough on their own for a
-    container→object shape change: the break is losing ``[0]`` / ``["k"]``.
-    An attribute-first path (``.items[0]``, ``.data``) whose first attribute is
-    a known public name of the new return type is the rewritten form, not a
-    remaining container use. A first attribute outside that set still breaks.
-    When the new attributes are unknown, keep dict-old sites as container uses;
-    list-old attribute-first reads are not (a list never had attributes).
-    """
     fields = [field for field in chain.response_fields if field]
     if not fields:
         return False
@@ -410,7 +377,6 @@ def _container_response_use(chain: Chain, change: ApiChange) -> bool:
 
 
 def _top_level_attributes(names: tuple[str, ...]) -> set[str]:
-    """Top-level public names from structured return attributes (drop nested paths)."""
     found: set[str] = set()
     for item in names or ():
         name = (item or "").split("[", 1)[0].split(".", 1)[0].strip()
@@ -420,7 +386,6 @@ def _top_level_attributes(names: tuple[str, ...]) -> set[str]:
 
 
 def _first_attribute_name(field: str) -> str:
-    """``'.items[0]'`` / ``'.generations[0].text'`` → ``items`` / ``generations``."""
     if not field.startswith("."):
         return ""
     rest = field[1:]
@@ -434,17 +399,6 @@ def _with_return_classes(
     methods: dict[str, str] | None = None,
     surviving: set[str] | None = None,
 ) -> set[str]:
-    """Rewrite ``Factory.method`` once the wheel says what ``Factory`` returns.
-
-    ``__getitem__`` is the subscript ``client[name]``. Several rewrites fold
-    ``Owner.__getitem__.__getitem__.insert`` into the class that method returns.
-    A method the return class inherits is rewritten to the class that defines it.
-
-    When a return class left the surface but a same-named class remains
-    (module relocation), attribute the receiver to the surviving class — never
-    the deleted path. Stub-replaced constructors that used to return the old
-    class therefore do not match removed-member diffs under the old qualname.
-    """
     owners = methods or {}
     live = surviving or set()
     found = {sdk_method}
@@ -476,11 +430,6 @@ def _with_return_classes(
 
 
 def _surviving_return_class(klass: str, surviving: set[str]) -> str:
-    """Map a relocated return class to its surviving same-named path.
-
-    True removals (no same-named successor) keep the old path so removed-class
-    matching still works. Ambiguous same-name hits also keep the old path.
-    """
     if not klass or not surviving or klass in surviving:
         return klass
     leaf = klass.rsplit(".", 1)[-1]
@@ -497,7 +446,6 @@ def _surviving_return_class(klass: str, surviving: set[str]) -> str:
 
 
 def _same_named_class_survives(leaf: str, surviving: set[str], *, exclude: str = "") -> bool:
-    """True when another public class with this simple name still has members."""
     if not leaf or not leaf[:1].isupper() or not surviving:
         return False
     for name in surviving:
@@ -540,8 +488,6 @@ def _param_used(chain: Chain, name: str) -> bool:
     for param in (*chain.params, *chain.site_keywords):
         if param.lower() == wanted:
             return True
-    # A splat of a local record may list the field only under param_origins
-    # (declaration line) when params/site_keywords did not expand it.
     for param, *_rest in chain.param_origins:
         if param.lower() == wanted:
             return True

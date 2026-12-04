@@ -559,9 +559,6 @@ def _impact_body(
 
     pins = read_installed(root)
     pinned = (from_version or "").strip() or pins.get(dep.lower()) or ""
-    # Evidence classification is a hint, not a gate. Explicit --dep accepts
-    # any third-party PyPI name; refuse only stdlib, self packages, and
-    # common development-only tooling (including unused deps → empty impacts).
     if not impact_dep_allowed(dep, root, version=pinned or None):
         console.print(
             f"[red]{dep} is not an outside service.[/red] "
@@ -578,8 +575,6 @@ def _impact_body(
 
     typed = {dep: pinned} if pinned and installed_version(dep) not in {"", pinned} else {}
     with types_from(typed):
-        # Pass --dep as the focused service so an unclassified third-party
-        # SDK still lands on the map (evidence remains a hint only).
         service_map, _blast = build_service_map(root, service=dep)
     impacts, diffed, notes = collect_impacts(
         root,

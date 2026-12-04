@@ -146,7 +146,6 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "Context pack (JSON):\n"
         f"{json.dumps(user, indent=2)}\n\n"
     )
-    # Compact one-liner outside the indented JSON so inventory does not balloon tokens.
     if inventory_line:
         body += inventory_line + "\n\n"
     body += "Return JSON with function_source and new_imports that fixes the flagged call site."

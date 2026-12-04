@@ -1,10 +1,3 @@
-"""Scratch copies of the consumer tree for apply recheck / batch / tests.
-
-Scratch directories must live *outside* the repo. When the process temp dir is
-under the repo (``TMPDIR`` pointed at the tree, or tempfile falling back to
-cwd), ``copytree(root, scratch)`` nests the scratch into itself.
-"""
-
 from __future__ import annotations
 
 import tempfile
@@ -26,12 +19,6 @@ _SCRATCH_IGNORE = (
 
 
 def scratch_temp_parent(root: Path) -> Path:
-    """Return a TemporaryDirectory parent that is not under ``root``.
-
-    Prefer the system temp when it is safe. If that temp sits inside the repo,
-    use the repo's parent (so the scratch is a sibling), or a fresh directory
-    next to the repo when the parent is unusable.
-    """
     root = root.resolve()
     system = Path(tempfile.gettempdir()).resolve()
     if not _is_under(system, root):
@@ -46,11 +33,6 @@ def scratch_temp_parent(root: Path) -> Path:
 
 @contextmanager
 def scratch_file_overlay(root: Path, rel: str, content: str) -> Iterator[Path]:
-    """Yield a temp tree that contains only the patched file at ``rel``.
-
-    The original ``root`` stays read-only. File-scoped recheck scans this
-    overlay (one file) instead of copying the whole consumer tree.
-    """
     with tempfile.TemporaryDirectory(
         prefix="conduit-apply-recheck-", dir=str(scratch_temp_parent(root))
     ) as tmp:

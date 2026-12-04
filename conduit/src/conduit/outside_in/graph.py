@@ -463,8 +463,6 @@ class _Scanner(ast.NodeVisitor):
         for alias in node.names:
             module = alias.name
             local = alias.asname or module.split(".")[0]
-            # Keep the full dotted path (``import pkg.sub``). Binding still
-            # resolves the local name to the package root when there is no ``as``.
             self._add_import(
                 RawImport(node.lineno, local, 0, module, None)
             )
@@ -736,9 +734,6 @@ class _Resolver:
         self._stem_index: dict[str, tuple[str, ...]] | None = None
         self._expr_memo: dict[tuple[str, str, int], Binding] = {}
         self._allow_fluent = True
-        # In-flight constructor-arg remembers. ``_remember_one_init`` resolves
-        # each arg with a fresh stack, so a cycle through that arg would
-        # otherwise re-enter forever.
         self._init_arg_stack: set[tuple[str, str, int]] = set()
         self.cloud_roots: frozenset[str] = frozenset()
         self._infer_returns()
@@ -784,8 +779,6 @@ class _Resolver:
                 continue
             base = _kind_prefix(spec)
             kind = f"{base}_import" if raw.imported is None else f"{base}_alias"
-            # ``import pkg.sub`` stores the full path in raw.module so impact can
-            # match a removed submodule; the binding target stays the package root.
             if raw.imported is None and raw.module:
                 symbol = raw.module
             else:
@@ -937,8 +930,6 @@ class _Resolver:
         if rel not in self.units:
             return {}
 
-        # Explicit stack so cyclic and deep (~thousands) import graphs finish
-        # without RecursionError. Frame: (module, deps_expanded).
         stack: list[tuple[str, bool]] = [(rel, False)]
         while stack:
             current, expanded = stack.pop()
@@ -949,7 +940,6 @@ class _Resolver:
                 continue
             if not expanded:
                 if current in self._binding_stack:
-                    # Cycle: callers already see the partial placeholder.
                     continue
                 self._binding_stack.add(current)
                 self._bindings[current] = {}
@@ -970,7 +960,6 @@ class _Resolver:
         return self._bindings.get(rel, {})
 
     def _import_deps(self, rel: str) -> list[str]:
-        """Project modules ``rel`` imports, for iterative binding order."""
         unit = self.units.get(rel)
         if unit is None:
             return []
@@ -1051,8 +1040,6 @@ class _Resolver:
     def _resolve_import(self, raw: RawImport, rel: str) -> Binding:
         dotted = _absolute_module(rel, raw.level, raw.module)
         if raw.imported is None:
-            # ``import pkg.sub`` binds ``pkg``, not ``pkg.sub``. An ``as`` alias
-            # keeps the full module path as the binding target.
             resolve_as = dotted or ""
             if (
                 dotted
@@ -2905,8 +2892,6 @@ def _dict_key_origins(
     if isinstance(node, ast.Call) and _is_dict_constructor(node):
         lineno = getattr(node, "lineno", 0) or 0
         found = _dict_introductions(node, "dict", lineno)
-        # ``dict(local_record)`` — positional mapping built from a NamedTuple /
-        # dataclass / TypedDict instance, not from keyword arguments.
         if not found and len(node.args) == 1 and not node.keywords:
             found = _record_field_origins(node.args[0], unit, enclosing, depth + 1)
         return found
@@ -2941,11 +2926,6 @@ def _dict_key_origins(
 def _record_field_origins(
     node: ast.AST, unit: ModUnit, enclosing: str, depth: int = 0
 ) -> list[tuple[str, int, str]]:
-    """Fields of a local NamedTuple / dataclass / TypedDict fed through a splat.
-
-    Handles ``obj._asdict()``, ``asdict(obj)``, ``obj.__dict__``, and the
-    instance / constructor expressions those forms wrap.
-    """
     if depth > 4:
         return []
     if isinstance(node, ast.Attribute) and node.attr == "__dict__":
@@ -2981,7 +2961,6 @@ def _is_asdict_call(func: ast.AST) -> bool:
 def _record_fields_for_name(
     name: str, unit: ModUnit, enclosing: str
 ) -> list[tuple[str, int, str]]:
-    """AnnAssign fields of a local record class bound or annotated as ``name``."""
     defn = _record_def(unit, enclosing, name)
     if defn is None:
         return []
@@ -2989,7 +2968,6 @@ def _record_fields_for_name(
 
 
 def _record_def(unit: ModUnit, enclosing: str, name: str) -> Def | None:
-    """A same-module NamedTuple / dataclass / TypedDict for ``name``, if any."""
     for key in ((enclosing, name), ("<module>", name)):
         annotation = unit.annotations.get(key)
         if annotation is not None:
@@ -3321,9 +3299,6 @@ class _RefScan(ast.NodeVisitor):
         if name == "isinstance" and len(node.args) >= 2:
             for expr in _atomic_exprs(node.args[1]):
                 self._record(expr, force=True)
-        # ``pkg.util.logger.setLevel(...)`` is a call on the method; also
-        # surface the package-rooted receiver ``pkg.util.logger`` so a removed
-        # module-level name matches when only ``import pkg`` is present.
         if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Attribute):
             receiver = node.func.value
             if _rooted_on_package(receiver, self.resolver, self.unit, self.enclosing):

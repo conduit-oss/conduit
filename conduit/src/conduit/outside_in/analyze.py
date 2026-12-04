@@ -53,14 +53,6 @@ def analyze_repo(
     specs: tuple[ServiceSpec, ...] | None = None,
     only_rels: set[str] | frozenset[str] | None = None,
 ) -> ServiceMap:
-    """Inventory external services and trace them inward.
-
-    Python is the only language pass. JS/TS belongs here as a second
-    analyzer that appends entries and chains, not as a parallel report.
-
-    ``only_rels`` limits parsing and chain extraction to those relative paths
-    (file-scoped apply recheck).
-    """
     if specs is not None:
         selected = specs
     else:
@@ -73,16 +65,6 @@ def analyze_repo(
 
 
 def _drop_unreached(service_map: ServiceMap) -> ServiceMap:
-    """Hide a distribution that nothing calls.
-
-    An import by itself is not usage. A call, constructor, webhook, or
-    other chain is. HTTP transports stay in the spec list so URL calls
-    can be attributed, and disappear here when no chain names them.
-
-    Exception: a dotted import symbol (``import pkg.sub`` / ``from pkg import Name``)
-    is enough to keep the service so impact can flag a removed submodule or
-    type at that import line even when nothing else calls into the package.
-    """
     reached = {chain.service for chain in service_map.chains}
     for entry in service_map.entries:
         if entry.kind.endswith(("_import", "_alias")) and "." in (entry.symbol or ""):

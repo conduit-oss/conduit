@@ -31,11 +31,6 @@ DEFAULT_MAX_ATTEMPTS = 3
 
 
 def apply_budget_seconds() -> float | None:
-    """Wall-clock apply budget from ``CONDUIT_APPLY_BUDGET_SECONDS``.
-
-    Unset or empty keeps today's behaviour (no budget). Invalid values are
-    ignored the same way.
-    """
     raw = os.environ.get(ENV_APPLY_BUDGET_SECONDS)
     if raw is None or not raw.strip():
         return None

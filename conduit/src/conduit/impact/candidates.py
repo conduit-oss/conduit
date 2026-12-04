@@ -1,12 +1,3 @@
-"""Replacement candidates for removed symbols, derived from a wheel pair.
-
-Candidates are public callables that appear only in the newer wheel. Ranking
-uses same-owner novelty, shared name tokens, leaf-name match, real parameters
-vs empty class signatures, and overlap with the removed symbol's parameters /
-call-site kwargs. Prefer public package paths over private modules, and demote
-beta / types-helper / event-namespace noise. No vendor tables.
-"""
-
 from __future__ import annotations
 
 import re
@@ -66,7 +57,6 @@ def _segment_base(part: str) -> str:
 
 
 def path_has_private_segment(symbol: str) -> bool:
-    """True when any dotted segment is a private module/name (``_foo``)."""
     for part in symbol.split("."):
         base = _segment_base(part)
         if base.startswith("_") and not (base.startswith("__") and base.endswith("__")):
@@ -75,7 +65,6 @@ def path_has_private_segment(symbol: str) -> bool:
 
 
 def strip_private_segments(symbol: str) -> str:
-    """Drop private ``_mod`` segments so public/private aliases compare equal."""
     kept: list[str] = []
     for part in symbol.split("."):
         base = _segment_base(part)
@@ -91,7 +80,6 @@ def _preview_penalty(symbol: str) -> int:
 
 
 def _types_helper_penalty(symbol: str, removed_leaf: str) -> int:
-    """Demote ``types.*`` BaseModel helpers unless the removed name is one."""
     leaf = leaf_name(symbol).lower()
     if leaf not in _TYPE_HELPERS:
         return 0
@@ -104,14 +92,12 @@ def _types_helper_penalty(symbol: str, removed_leaf: str) -> int:
 
 
 def _async_leaf_stem(leaf: str) -> str | None:
-    """``acreate`` → ``create`` when the name looks like an async alias."""
     if len(leaf) > 1 and leaf.startswith("a") and leaf[1:].isalpha():
         return leaf[1:]
     return None
 
 
 def _leaf_match_score(candidate: str, removed_symbol: str) -> tuple[int, int]:
-    """``(leaf_match, async_client_boost)`` for ranking."""
     removed_leaf = leaf_name(removed_symbol)
     cand_leaf = leaf_name(candidate)
     removed_forms = _fold_plural(removed_leaf.lower())
@@ -121,25 +107,20 @@ def _leaf_match_score(candidate: str, removed_symbol: str) -> tuple[int, int]:
     stem = _async_leaf_stem(removed_leaf.lower())
     if stem and stem in cand_forms:
         leaf_match = 1
-        # Prefer the async client when the old name was ``a*``.
         if any(_segment_base(part).startswith("Async") for part in candidate.split(".")):
             async_boost = 1
     elif leaf_match and not stem:
-        # Sync removals prefer the non-Async client when both exist.
         if any(_segment_base(part).startswith("Async") for part in candidate.split(".")):
             async_boost = -1
     return leaf_match, async_boost
 
 
 def _class_member_key(symbol: str) -> tuple[str, str]:
-    """Stable ``(owner, member)`` key so private/public aliases collapse."""
     canonical = strip_private_segments(symbol)
     leaf = leaf_name(canonical).lower()
     parent = canonical.rsplit(".", 1)[0] if "." in canonical else canonical
-    # Instance paths: owner is the constructor class leaf (``Client``).
     if "()" in parent:
         owner = _segment_base(parent.split("()", 1)[0].rsplit(".", 1)[-1]).lower()
-        # Distinguish access chains under the same client (chat vs embeddings).
         chain = parent.split("()", 1)[-1].lstrip(".").lower()
         return (f"{owner}:{chain}", leaf)
     owner = _segment_base(parent.rsplit(".", 1)[-1]).lower()
@@ -147,7 +128,6 @@ def _class_member_key(symbol: str) -> tuple[str, str]:
 
 
 def _owner_path(symbol: str) -> str:
-    """Qualname owner: everything before the last segment, ignoring ``()``."""
     if "." not in symbol:
         return ""
     parent = symbol.rsplit(".", 1)[0]
@@ -155,7 +135,6 @@ def _owner_path(symbol: str) -> str:
 
 
 def _same_owner_boost(candidate: str, removed_symbol: str) -> int:
-    """1 when a new member shares the removed symbol's owner path."""
     removed_owner = _owner_path(removed_symbol)
     if not removed_owner:
         return 0
@@ -163,7 +142,6 @@ def _same_owner_boost(candidate: str, removed_symbol: str) -> int:
 
 
 def _noise_namespace_penalty(symbol: str, removed_symbol: str) -> int:
-    """Demote events/webhooks/testing/mocks unless the removal lives there."""
     removed_parts = {_segment_base(part).lower() for part in removed_symbol.split(".")}
     if removed_parts & _NOISE_NAMESPACES:
         return 0
@@ -172,11 +150,6 @@ def _noise_namespace_penalty(symbol: str, removed_symbol: str) -> int:
 
 
 def format_symbol_signature(sym: Symbol, *, display: str | None = None) -> str:
-    """Render ``name(params)``. ``display`` overrides the qualname (instance paths).
-
-    Coroutine functions (``async def``) are prefixed with ``async `` so apply
-    prompts and post-checks can require ``await`` at call sites.
-    """
     params = list(sym.params)
     if sym.kwonly:
         params.append("*")
@@ -202,19 +175,6 @@ def pick_candidates(
     hint_names: Iterable[str] | None = None,
     limit: int = MAX_CANDIDATES,
 ) -> list[dict[str, object]]:
-    """Return up to ``limit`` ``{symbol, signature, async}`` replacement rows.
-
-    Prefer new members on the same owner, then callables with real parameters,
-    leaf-name matches, shared path tokens (package-root tokens that dominate
-    the added set are down-weighted), and parameter overlap with the removed
-    signature / call-site kwargs. ``async`` is true when the signature was
-    built from ``async def``.
-
-    ``hint_names`` are public surface names grounded in a raise-only stub's
-    message; matching added signatures (and their members) rank first.
-    Public package paths beat private modules; beta/types helpers and
-    event/webhook/test namespaces are demoted.
-    """
     want = symbol_tokens(removed_symbol)
     params_map = added_params or {}
     wanted_params = {
@@ -230,7 +190,6 @@ def pick_candidates(
     if not want and not wanted_params and not hinted:
         return []
 
-    # Drop private-module paths when an equivalent public path is present.
     public_keys = {
         strip_private_segments(name)
         for name in added_signatures
@@ -267,7 +226,6 @@ def pick_candidates(
             cand_params = _params_from_signature(signature)
         param_overlap = len(wanted_params & cand_params) if wanted_params else 0
         same_owner = _same_owner_boost(name, removed_symbol)
-        # Keep same-owner additions even when rare-token overlap is empty.
         if not shared and param_overlap == 0 and not same_owner:
             continue
         leaf_match, async_boost = _leaf_match_score(name, removed_symbol)
@@ -276,7 +234,6 @@ def pick_candidates(
         # Demote empty class/TypedDict-style signatures.
         empty_sig = 1 if n_params == 0 else 0
         is_public = 0 if path_has_private_segment(name) else 1
-        # Same-owner new members outrank leaf matches; kwargs stay secondary.
         score = (
             same_owner,
             param_overlap,
@@ -291,7 +248,7 @@ def pick_candidates(
             sum(len(token) for token in shared),
             -empty_sig,
             -len(name),
-            name,  # deterministic tie-break
+            name,
         )
         scored.append((score, name, signature))
     scored.sort(key=lambda item: item[0], reverse=True)
@@ -329,10 +286,6 @@ def stub_hint_candidates(
     *,
     limit: int = MAX_CANDIDATES,
 ) -> list[dict[str, str]]:
-    """Top-ranked candidates whose path mentions a stub-message surface name.
-
-    Includes the hinted type itself and its members (``Hub(token).list_streams``).
-    """
     leaves = [name.rsplit(".", 1)[-1] for name in hint_names if name]
     if not leaves or not added_signatures:
         return []
@@ -341,7 +294,6 @@ def stub_hint_candidates(
         hit_index = _hint_match_index(symbol, leaves)
         if hit_index is None:
             continue
-        # Prefer the client/type constructor, then shorter member paths.
         ctor_first = 0 if _is_hint_constructor(symbol, leaves) else 1
         member_depth = symbol.count(").")
         ranked.append(
@@ -381,7 +333,6 @@ def _symbol_mentions_leaf(symbol: str, leaf: str) -> bool:
 
 
 def _is_hint_constructor(symbol: str, leaves: list[str]) -> bool:
-    """True for ``pkg.Hub(...)`` with no attribute after the call."""
     for leaf in leaves:
         token = f"{leaf}("
         start = 0
@@ -396,7 +347,6 @@ def _is_hint_constructor(symbol: str, leaves: list[str]) -> bool:
             if close == -1:
                 return False
             return symbol[close + 1 :] == ""
-        # Bare class qualname without a call still counts as the type itself.
         head = symbol.split("(", 1)[0]
         if head == leaf or head.endswith("." + leaf):
             return True
@@ -431,7 +381,6 @@ def needs_replacement_candidates(*, kind: str, new: str) -> bool:
 
 
 def under_removed_module(symbol: str, removed_symbols: Iterable[str]) -> bool:
-    """True when ``symbol`` is a removed submodule or a name under one."""
     if not symbol:
         return False
     removed = {name for name in removed_symbols if name}
@@ -447,11 +396,6 @@ def pick_leaf_candidates(
     surface: Iterable[str] | None = None,
     limit: int = MAX_CANDIDATES,
 ) -> list[dict[str, object]]:
-    """Candidates whose leaf equals the removed leaf; empty when none match.
-
-    Used for symbols under a wholly removed submodule so token overlap with
-    the package root cannot invent a replacement path.
-    """
     want = leaf_name(removed_symbol)
     if not want:
         return []

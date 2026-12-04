@@ -23,16 +23,10 @@ class Symbol:
     kwonly: tuple[str, ...]
     required: tuple[str, ...]
     deprecated: bool
-    # How a callable binds: ``instance`` / ``classmethod`` / ``staticmethod``, or
-    # empty for module-level functions and class objects.
     binding: str = ""
-    # True when the defining node is ``async def`` (coroutine function).
     is_async: bool = False
-    #: True when the body is only an unconditional raise (tombstone stub).
     raise_only_stub: bool = False
-    #: Identifier tokens from the raised message (filtered later against the surface).
     stub_hints: tuple[str, ...] = ()
-    #: Text of the raise message, when this is a raise-only stub.
     stub_message: str = ""
 
 
@@ -75,8 +69,6 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     new_returns = _return_kinds(new_index)
     new_owners = _method_owners(new_index)
     new_typed = any(kind in _TYPED_KINDS for kind in _class_kinds(new_index).values())
-    # Class moved modules (same simple name + overlapping public members): do not
-    # treat unchanged members as removed; retarget real member breaks to the new path.
     relocated = _relocated_classes(
         before, after, old_index, new_index, aliases=new_aliases
     )
@@ -90,8 +82,6 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
             # A callable that survives only as an import or module value changed
             # kind; that is not a removal (callers may still see a low-severity
             # hit elsewhere when the new binding is not callable).
-            # Inherited methods resolved through a base in the new wheel also
-            # survive: ``new_owners`` maps subclass.method → base.method.
             if name in new_public:
                 continue
             if name not in new_owners:
@@ -114,9 +104,6 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
                     )
                 )
         else:
-            # Raise-only stubs are removals, not signature edits. Diffing params
-            # would report param_removed (named params vanished into *args/**kwargs)
-            # and leave empty candidates while the call still raises.
             if other.raise_only_stub and not sym.raise_only_stub:
                 message = (other.stub_message or "").strip()
                 detail = f"{_short(name)} removed"
@@ -189,7 +176,6 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
             )
     old_values = _module_values(old_index)
     callable_names = set(before) | set(after)
-    # Value surface for moves: same leaf under another public path is not a removal.
     value_surface = set(new_public) | set(new_values)
     by_relative, by_leaf = _public_suffix_index(value_surface)
     for name in sorted(old_values - new_values):
@@ -228,8 +214,6 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
                 source="wheel",
             )
         )
-    # A whole submodule gone from the new wheel: public names under it are
-    # removals, unless the same relative leaf lives elsewhere (a move).
     gone_modules = _public_modules(old_index) - _public_modules(new_index)
     changes = _resolve_gone_module_symbols(
         changes,
@@ -248,14 +232,11 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
         if name in before:
             continue
         display = publish.get(name, name)
-        # Prefer a public re-export over a private defining path for the same symbol.
         display = _prefer_public_display(display, new_aliases)
-        # Instance methods collapse onto one access path when re-exported.
         added_signatures.setdefault(display, format_symbol_signature(sym, display=display))
         added_params.setdefault(display, symbol_param_names(sym))
     before_params = {name: symbol_param_names(sym) for name, sym in before.items()}
     stub_names = {name for name, sym in after.items() if sym.raise_only_stub}
-    # Hints must name a real replacement on the new surface, not the stub itself.
     hint_surface = new_public - stub_names
     stub_hints: dict[str, tuple[str, ...]] = {}
     for name, sym in after.items():
@@ -268,8 +249,6 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
         if grounded:
             stub_hints[name] = grounded
     diff = _WheelDiff(changes)
-    # Rewrite old return-class paths through relocation so receivers bound from
-    # stub-replaced constructors attribute to the new class, not the deleted module.
     diff.return_classes = _rewrite_return_classes(_return_classes(old_index), relocated)
     diff.methods = _method_owners(old_index)
     diff.surviving = new_public
@@ -277,7 +256,6 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     diff.added_params = added_params
     diff.before_params = before_params
     diff.stub_hints = stub_hints
-    # Return kinds / fields keyed by defining path and by published candidate display.
     candidate_return_kinds: dict[str, str] = dict(new_returns)
     candidate_return_attrs: dict[str, tuple[str, ...]] = {}
     for name, kind in new_returns.items():
@@ -422,23 +400,6 @@ def _diff_from_cache(payload: dict) -> _WheelDiff | None:
 
 
 class _WheelDiff(list):
-    """A wheel diff plus the facts the matcher needs to follow returns.
-
-    Callers that only iterate the changes keep working. ``return_classes``
-    maps a function qualname to the class it constructs. ``methods`` maps
-    ``Class.method`` to the base that defines it when the class itself does
-    not. ``surviving`` is every public name the new wheel still exports.
-    ``added_signatures`` maps qualnames present only in the newer wheel to a
-    short signature string (for apply replacement candidates).
-    ``added_params`` / ``before_params`` hold parameter names for scoring.
-    ``stub_hints`` maps a raise-only stub qualname to public names grounded
-    in the new surface (from the raise message).
-    ``old_return_kinds`` / ``new_return_kinds`` classify callable returns
-    (``list`` / ``dict`` / ``object`` / ``model``). ``return_attrs`` lists
-    public attribute names on typed new returns (for apply rewrite guidance).
-    ``gone_modules`` are public submodules present only in the older wheel.
-    ``relocated_classes`` maps an old class qualname to its new-module home.
-    """
 
     return_classes: dict[str, set[str]]
     methods: dict[str, str]
@@ -1046,11 +1007,6 @@ def _symbol(qualname: str, node: ast.AST) -> Symbol:
 
 
 def is_raise_only_stub(node: ast.AST) -> bool:
-    """True when a callable's body (ignoring docstring / plain assignments) only raises.
-
-    Guard functions that raise conditionally, ``@abstractmethod`` methods, and
-    ``NotImplementedError`` placeholders are not tombstones.
-    """
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return False
     if _is_abstractmethod(node):
@@ -1059,7 +1015,6 @@ def is_raise_only_stub(node: ast.AST) -> bool:
 
 
 def stub_message_hints(node: ast.AST) -> tuple[str, ...]:
-    """Identifier tokens mentioned in a raise-only stub's message / example."""
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return ()
     texts: list[str] = []
@@ -1078,7 +1033,6 @@ def stub_message_hints(node: ast.AST) -> tuple[str, ...]:
 
 
 def stub_raise_message(node: ast.AST) -> str:
-    """Primary string argument of the unconditional raise, if any."""
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return ""
     body = _strip_stub_preamble(node.body)
@@ -1094,7 +1048,6 @@ def stub_raise_message(node: ast.AST) -> str:
 
 
 def _stub_hints_on_surface(hints: tuple[str, ...], new_public: set[str]) -> tuple[str, ...]:
-    """Public surface names (by leaf) that appear in a stub raise message."""
     if not hints or not new_public:
         return ()
     by_leaf: dict[str, list[str]] = {}
@@ -1109,7 +1062,6 @@ def _stub_hints_on_surface(hints: tuple[str, ...], new_public: set[str]) -> tupl
                 continue
             seen.add(cand)
             found.append(cand)
-    # Prefer PascalCase client/type names first when several hints hit.
     found.sort(
         key=lambda name: (
             0 if name.rsplit(".", 1)[-1][:1].isupper() else 1,
@@ -1130,7 +1082,6 @@ def _body_only_raises(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     body = _strip_stub_preamble(node.body)
     if len(body) != 1 or not isinstance(body[0], ast.Raise):
         return False
-    # Any ``return`` elsewhere means this is not a pure tombstone.
     for child in _walk_function(node):
         if isinstance(child, ast.Return):
             return False
@@ -1140,7 +1091,6 @@ def _body_only_raises(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
 
 
 def _strip_stub_preamble(body: list[ast.stmt]) -> list[ast.stmt]:
-    """Drop a leading docstring and plain assignments used to build the message."""
     out = list(body)
     if out and isinstance(out[0], ast.Expr) and _is_docstring(out[0]):
         out = out[1:]
@@ -1169,7 +1119,6 @@ def _is_docstring(node: ast.stmt) -> bool:
 
 
 def _is_plain_assignment(node: ast.stmt) -> bool:
-    """Allow string / example bindings used only to build the raise message."""
     if isinstance(node, ast.Assign):
         return _is_message_expr(node.value)
     if isinstance(node, ast.AnnAssign) and node.value is not None:
@@ -1256,7 +1205,6 @@ _STUB_HINT_STOPWORDS = frozenset(
 
 
 def _binding_kind(node: ast.AST) -> str:
-    """``instance`` / ``classmethod`` / ``staticmethod``, or empty for plain functions."""
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return ""
     for deco in node.decorator_list:
@@ -1282,7 +1230,6 @@ def _path_has_private_segment(name: str) -> bool:
 
 
 def _public_alias_name(qual: str, aliases: dict[str, tuple[str, ...]] | None) -> str:
-    """Prefer a public re-export (``pkg.Client``) over ``pkg._client.Client``."""
     if not aliases:
         return qual
     names = list(aliases.get(qual, ()))
@@ -1300,7 +1247,6 @@ def _public_alias_name(qual: str, aliases: dict[str, tuple[str, ...]] | None) ->
 
 
 def _prefer_public_display(display: str, aliases: dict[str, tuple[str, ...]] | None) -> str:
-    """Rewrite ``pkg._mod.Name`` / ctor roots to a public alias when one exists."""
     if not aliases or not _path_has_private_segment(display):
         return display
     if "()" in display:
@@ -1318,7 +1264,6 @@ def _instance_publish_paths(
     *,
     aliases: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, str]:
-    """Map instance-method qualnames to ``Owner().attr.method`` access paths."""
     holders = _instance_holders(root)
     published: dict[str, str] = {}
     for name, sym in symbols.items():
@@ -1343,8 +1288,6 @@ def _format_instance_access(
 ) -> str:
     chain = _holder_chain(owner, holders)
     if not chain:
-        # Re-exports keep the public owner name but holders are keyed by the
-        # defining class; reuse a same-leaf holder chain when present.
         leaf = owner.rsplit(".", 1)[-1]
         alts = [held for held in holders if held.rsplit(".", 1)[-1] == leaf]
         alts.sort(key=lambda held: (-_path_prefix_len(owner, held), held.count("."), len(held)))
@@ -1383,13 +1326,6 @@ def _ctor_call(
 def _holder_chain(
     type_qual: str, holders: dict[str, list[tuple[str, str]]]
 ) -> list[tuple[str, str]]:
-    """``[(root, attr), ...]`` walking down from a constructing owner to ``type_qual``.
-
-    Empty when nothing holds ``type_qual`` — callers use ``Type().method`` instead.
-    When several holders exist, prefer the longest chain to a root (e.g. Client.chat
-    then completions, not a same-named sibling attribute on Client).
-    """
-    # parent_edge[held] = (holder, attr) chosen for the deepest path to a root.
     best_edges: list[tuple[str, str]] | None = None
 
     def walk(node: str, edges: list[tuple[str, str]], seen: set[str]) -> None:
@@ -1416,7 +1352,6 @@ def _holder_chain(
 
 
 def _instance_holders(root: Path) -> dict[str, list[tuple[str, str]]]:
-    """``held_type -> [(holder_class, attr), ...]`` from ``__init__``, annotations, properties."""
     found: dict[str, list[tuple[str, str]]] = {}
     class_nodes: list[tuple[str, str, ast.ClassDef, dict[str, str]]] = []
     for py in sorted(root.rglob("*.py")):
@@ -1472,10 +1407,6 @@ def _instance_holders(root: Path) -> dict[str, list[tuple[str, str]]]:
             matches = [qual for qual in class_set if qual.rsplit(".", 1)[-1] == leaf]
             if not matches:
                 return
-            # Prefer the defining module that shares the longest path prefix with
-            # the unresolved name, then the shortest remaining qualname so
-            # ``resources.Completions`` maps to ``resources.completions.Completions``
-            # rather than ``resources.chat.completions.Completions``.
             prefix = held.rpartition(".")[0]
 
             def rank(qual: str) -> tuple[int, int, int]:
@@ -1683,7 +1614,6 @@ def _class_quals(mods: dict[str, _Mod]) -> set[str]:
 
 
 def _class_member_fingerprint(qual: str, symbols: dict[str, Symbol]) -> dict[str, tuple[str, ...]]:
-    """Public member name → (params..., kwonly...) for relocation comparison."""
     prefix = qual + "."
     found: dict[str, tuple[str, ...]] = {}
     for name, sym in symbols.items():
@@ -1704,17 +1634,6 @@ def _relocated_classes(
     *,
     aliases: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, str]:
-    """Old class qualname → new class qualname when the type moved modules.
-
-    A removed class relocates when a same-named class in the new wheel still
-    carries overlapping public members (names + parameters). Signature changes
-    or missing members are handled later under the new path.
-
-    Plain exception classes (no public members) relocate on a unique same-leaf
-    hit, or via ``_renamed_exception_dest`` when the leaf was renamed.
-    Destinations prefer a public re-export (``pkg.Name``) over a private
-    defining path (``pkg._mod.Name``) when ``aliases`` lists one.
-    """
     old_classes = {qual for qual in _class_quals(old_index) if qual in before}
     new_classes = {qual for qual in _class_quals(new_index) if qual in after}
     old_bases = _class_base_map(old_index)
@@ -1745,8 +1664,6 @@ def _relocated_classes(
                 relocated[old_qual] = _public_dest(dest)
             continue
         old_fp = _class_member_fingerprint(old_qual, before)
-        # Marker / exception types with no public members: a unique same-leaf
-        # exception in the new wheel is a move; otherwise try a renamed match.
         if not old_fp:
             if (
                 len(candidates) == 1
@@ -1772,11 +1689,8 @@ def _relocated_classes(
         for cand in candidates:
             new_fp = _class_member_fingerprint(cand, after)
             score = sum(1 for member, fp in old_fp.items() if new_fp.get(member) == fp)
-            # Same-named class with no overlapping signatures is unrelated.
             if score == 0 and not (set(old_fp) & set(new_fp)):
                 continue
-            # Overlap on member *names* still counts as relocation when a
-            # member was removed or its parameters changed.
             if score == 0:
                 score = len(set(old_fp) & set(new_fp))
             if score == 0:
@@ -1793,7 +1707,6 @@ def _relocated_classes(
 
 
 def _relocated_owner(name: str, relocated: dict[str, str]) -> str | None:
-    """Owning class qualname when ``name`` is a member of a relocated class."""
     if name in relocated:
         return name
     for old_cls in relocated:
@@ -1812,20 +1725,11 @@ def _relocated_removal(
     relocated: dict[str, str],
     aliases: dict[str, tuple[str, ...]],
 ) -> list[ApiChange] | None:
-    """Handle a missing symbol that belongs to a relocated class.
-
-    Returns an empty list when the symbol survives unchanged on the new class,
-    a list of retargeted changes when a member really broke, or ``None`` when
-    this name is not part of a relocation (caller should emit a normal removal).
-    """
     owner = _relocated_owner(name, relocated)
     if owner is None:
         return None
     new_cls = relocated[owner]
     if name == owner:
-        # Optional moved note for the class itself; members carry real breaks.
-        # Plain exception/marker types keep kind ``removed`` (with ``new`` set)
-        # so import/except sites still match; classes with members stay ``moved``.
         empty = not _class_member_fingerprint(owner, before)
         return [
             _alias(
@@ -1859,7 +1763,6 @@ def _relocated_removal(
                 aliases,
             )
         ]
-    # Same parameters → unchanged member on the moved class.
     if (sym.params, sym.kwonly) == (other.params, other.kwonly):
         return []
     retargeted: list[ApiChange] = []
@@ -1887,7 +1790,6 @@ def _relocated_removal(
 def _rewrite_return_classes(
     returns: dict[str, set[str]], relocated: dict[str, str]
 ) -> dict[str, set[str]]:
-    """Point constructor→class maps at the relocated class path when applicable."""
     if not relocated:
         return returns
     rewritten: dict[str, set[str]] = {}
@@ -1927,18 +1829,10 @@ def _response_shape_changed(
     *,
     new_owners: dict[str, str] | None = None,
 ) -> tuple[str, str] | None:
-    """Container (dict / sequence) then a non-subscriptable attribute object.
-
-    ``BaseModel`` stays ``model``; any other attribute-shaped class is ``object``.
-    When the new wheel defines the method only on a base class, ``new_owners``
-    maps the subclass qualname to that defining path.
-    """
     old_kind = old_returns.get(name, "")
     if old_kind not in _CONTAINER_KINDS:
         return None
     if removed:
-        # Still exported via a base in the same wheel: treat as a shape change
-        # on the surviving path, not a removal.
         inherited = _lookup_return_kind(name, new_returns, new_owners or {})
         if inherited in _TYPED_KINDS:
             return old_kind, inherited
@@ -1956,7 +1850,6 @@ def _lookup_return_kind(
     returns: dict[str, str],
     owners: dict[str, str],
 ) -> str:
-    """Return kind for ``name``, following inherited defining paths."""
     kind = returns.get(name, "")
     if kind:
         return kind
@@ -1981,13 +1874,6 @@ def _response_shape_detail(
 
 
 def _return_type_public_attrs(mods: dict[str, _Mod], qual: str) -> tuple[str, ...]:
-    """Public attribute names of the value ``qual`` returns.
-
-    Dynamic ``type(..., {keys})`` / ``SimpleNamespace(...)`` yields those keys.
-    A constructed or annotated class yields its public fields and properties.
-    When a top-level field is a sequence of typed objects, also include one
-    level of element paths (``choices[0].message.content``).
-    """
     if not qual:
         return ()
     for mod in mods.values():
@@ -2017,7 +1903,6 @@ def _attrs_from_returns(
         for name in _attrs_from_expr(mod, expr, assigns, mods, depth=0):
             if not name or name in seen:
                 continue
-            # Nested paths (``choices[0].message.content``) are guidance strings.
             head = name.split("[", 1)[0].split(".", 1)[0]
             if not _public(head):
                 continue
@@ -2068,7 +1953,6 @@ def _unique_attrs(names: list[str]) -> list[str]:
 
 
 def _dynamic_object_attr_names(node: ast.Call) -> list[str]:
-    """Keys from ``type(..., {..})()`` / ``SimpleNamespace(...)`` constructions."""
     if isinstance(node.func, ast.Call) and _call_name_is(node.func.func, "type"):
         return _type_build_attr_names(node.func)
     if _call_name_is(node.func, "type"):
@@ -2101,7 +1985,6 @@ def _type_build_attr_names(node: ast.Call) -> list[str]:
 
 
 def _namespace_value_paths(value: ast.AST | None) -> list[str]:
-    """Nested guidance paths under a ``type(..., {field: value})`` entry."""
     if value is None:
         return []
     if isinstance(value, (ast.List, ast.Tuple)) and value.elts:
@@ -2114,7 +1997,6 @@ def _namespace_value_paths(value: ast.AST | None) -> list[str]:
 
 
 def _object_field_paths_from_expr(expr: ast.AST | None, *, depth: int) -> list[str]:
-    """Dotted field paths for a dynamically built object expression."""
     if expr is None or depth > 6:
         return []
     if isinstance(expr, ast.Call):
@@ -2132,7 +2014,6 @@ def _object_field_paths_from_expr(expr: ast.AST | None, *, depth: int) -> list[s
 
 
 def _type_build_nested_only(node: ast.Call) -> list[str]:
-    """Attribute paths inside a ``type`` namespace (no top-level duplication)."""
     if not _call_name_is(node.func, "type") or len(node.args) < 3:
         return []
     namespace = node.args[2]
@@ -2164,7 +2045,6 @@ def _sequence_element_paths(
     class_qual: str,
     depth: int,
 ) -> list[str]:
-    """``field[0].…`` paths when a constructed field is a sequence of typed objects."""
     if not class_qual or depth > 6:
         return []
     init = _class_init(mods, class_qual)
@@ -2213,7 +2093,6 @@ def _object_field_paths(
     *,
     depth: int,
 ) -> list[str]:
-    """Paths into a typed object (``body``, ``message.content``); no further sequences."""
     if expr is None or depth > 6:
         return []
     if isinstance(expr, ast.Await):
@@ -2278,7 +2157,6 @@ def _class_init(mods: dict[str, _Mod], dotted: str) -> ast.FunctionDef | ast.Asy
 
 
 def _init_self_fields(init: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, str]:
-    """``self.attr -> param`` when ``__init__`` assigns a parameter onto ``self``."""
     params = {arg.arg for arg in list(init.args.args) + list(init.args.kwonlyargs)}
     params.discard("self")
     fields: dict[str, str] = {}
@@ -2309,7 +2187,6 @@ def _init_self_fields(init: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str,
 
 
 def _bind_init_values(init: ast.FunctionDef | ast.AsyncFunctionDef, call: ast.Call) -> dict[str, ast.AST]:
-    """Map ``__init__`` parameter names to the values passed at ``call``."""
     positional = [arg.arg for arg in init.args.args if arg.arg != "self"]
     bound: dict[str, ast.AST] = {}
     for index, arg in enumerate(call.args):
@@ -2322,7 +2199,6 @@ def _bind_init_values(init: ast.FunctionDef | ast.AsyncFunctionDef, call: ast.Ca
 
 
 def _class_public_attrs(mods: dict[str, _Mod], dotted: str) -> tuple[str, ...]:
-    """Public fields and properties of ``dotted``, including ``self.x`` in ``__init__``."""
     if not dotted:
         return ()
     node = _find_class(mods, dotted)
@@ -2507,20 +2383,6 @@ def _public_imports(mods: dict[str, _Mod]) -> set[str]:
 
 
 def _module_values(mods: dict[str, _Mod]) -> set[str]:
-    """Public data names assigned at module level (``pkg.api_base = ...``).
-
-    Functions and classes are already in the callable surface. Names that
-    start with ``_`` are not part of that surface.
-
-    Public re-exports of those values (``from ._constants import HUMAN as HUMAN``,
-    or ``from m import X``, listed in ``__all__`` when present) are part of the
-    consumer-facing constant set, resolved against this wheel's own modules.
-    Without that, a removed re-export is only visible as a private defining
-    path and never matches ``pkg.HUMAN`` reads.
-
-    Public submodules themselves (``pkg.sub``) are also part of the surface:
-    ``import pkg.sub`` breaks when that file is gone, even with no attribute use.
-    """
     found: set[str] = set()
     assigned = _assigned_value_locals(mods)
     for mod in mods.values():
@@ -2539,7 +2401,6 @@ def _module_values(mods: dict[str, _Mod]) -> set[str]:
                 if not _public(target.id) or target.id in defined:
                     continue
                 found.add(f"{mod.name}.{target.id}")
-        # Public module re-exports of data names (not callables/classes).
         if any(part.startswith("_") for part in mod.name.split(".") if part):
             continue
         allow = set(mod.exported) if mod.exported else None
@@ -2555,7 +2416,6 @@ def _module_values(mods: dict[str, _Mod]) -> set[str]:
 
 
 def _assigned_value_locals(mods: dict[str, _Mod]) -> dict[str, set[str]]:
-    """Module → public names bound by assignment (not class/function defs)."""
     found: dict[str, set[str]] = {}
     for mod in mods.values():
         defined = {name for name in mod.defined if "." not in name}
@@ -2586,7 +2446,6 @@ def _resolves_to_assigned_value(
     assigned: dict[str, set[str]],
     stack: set[tuple[str, str]] | None = None,
 ) -> bool:
-    """True when ``module.name`` follows imports to a module-level data assignment."""
     key = (module, name)
     seen = stack if stack is not None else set()
     if key in seen or module not in mods:
@@ -2605,7 +2464,6 @@ def _resolves_to_assigned_value(
 
 
 def _public_modules(mods: dict[str, _Mod]) -> set[str]:
-    """Public submodule paths present in the wheel (``pkg.sub``, not the top package)."""
     found: set[str] = set()
     for name in mods:
         parts = [part for part in name.split(".") if part]
@@ -2618,13 +2476,11 @@ def _public_modules(mods: dict[str, _Mod]) -> set[str]:
 
 
 def _under_gone_module(symbol: str, gone_modules: set[str]) -> bool:
-    """True when ``symbol`` is a removed submodule or a name defined under one."""
     if not symbol or not gone_modules:
         return False
     if symbol in gone_modules:
         return True
     parts = [part for part in symbol.split(".") if part]
-    # Walk prefixes instead of scanning every gone module (large wheels).
     for index in range(len(parts) - 1, 0, -1):
         if ".".join(parts[:index]) in gone_modules:
             return True
@@ -2632,7 +2488,6 @@ def _under_gone_module(symbol: str, gone_modules: set[str]) -> bool:
 
 
 def _public_suffix_index(new_public: set[str]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    """Relative-suffix and leaf indexes over ``new_public`` for gone-module moves."""
     by_relative: dict[str, list[str]] = {}
     by_leaf: dict[str, list[str]] = {}
     for name in new_public:
@@ -2642,7 +2497,6 @@ def _public_suffix_index(new_public: set[str]) -> tuple[dict[str, list[str]], di
         by_leaf.setdefault(parts[-1], []).append(name)
         for start in range(1, len(parts)):
             by_relative.setdefault(".".join(parts[start:]), []).append(name)
-        # ``name == relative`` when the new path has no package prefix.
         by_relative.setdefault(name, []).append(name)
     return by_relative, by_leaf
 
@@ -2653,11 +2507,6 @@ def _unique_relative_leaf_dest(
     *,
     by_relative: dict[str, list[str]] | None = None,
 ) -> str:
-    """New-wheel path that uniquely ends with the package-relative leaf of ``symbol``.
-
-    ``acmekit.util.logger`` → relative ``util.logger`` → ``acmekit.core.util.logger``
-    when that suffix is unique on the new surface.
-    """
     parts = [part for part in (symbol or "").split(".") if part]
     if len(parts) < 2:
         return ""
@@ -2691,13 +2540,6 @@ def _resolve_gone_module_symbols(
     new_index: dict[str, _Mod] | None = None,
     aliases: dict[str, tuple[str, ...]] | None = None,
 ) -> list[ApiChange]:
-    """Turn gone-submodule removals into moves when a relative leaf still exists.
-
-    Otherwise keep the removal and, when no same-leaf name remains anywhere on
-    the new surface, try a renamed-exception match; if that also fails, tell
-    apply the symbol has no replacement. Prefer a public re-export over a
-    private defining path when ``aliases`` lists one.
-    """
     if not gone_modules:
         return changes
     by_relative, by_leaf = _public_suffix_index(new_public)
@@ -2847,7 +2689,6 @@ _BUILTIN_EXCEPTIONS = frozenset(
 
 
 def _exception_leaf_tokens(leaf: str) -> frozenset[str]:
-    """CamelCase tokens of a class leaf, ignoring Error/Exception and leading API."""
     pieces = _CAMEL_LEAF.findall(leaf) or ([leaf] if leaf else [])
     tokens = [piece.lower() for piece in pieces if piece]
     while tokens and tokens[-1] in _EXCEPTION_SUFFIX:
@@ -2858,7 +2699,6 @@ def _exception_leaf_tokens(leaf: str) -> frozenset[str]:
 
 
 def _is_exception_type(qual: str, bases: dict[str, tuple[str, ...]]) -> bool:
-    """True when ``qual`` subclasses a builtin exception in this wheel's hierarchy."""
     if not qual:
         return False
     queue = [qual]
@@ -2876,7 +2716,6 @@ def _is_exception_type(qual: str, bases: dict[str, tuple[str, ...]]) -> bool:
 
 
 def _exception_base_leaves(qual: str, bases: dict[str, tuple[str, ...]]) -> frozenset[str]:
-    """Simple names of every base reachable from ``qual`` (including builtins)."""
     found: set[str] = set()
     queue = list(bases.get(qual, ()))
     seen = {qual}
@@ -2895,7 +2734,6 @@ def _sibling_module_scores(
     old_index: dict[str, _Mod],
     new_classes: set[str],
 ) -> dict[str, int]:
-    """How many same-leaf siblings from the old module landed in each new module."""
     parts = old_qual.rsplit(".", 1)
     if len(parts) < 2:
         return {}
@@ -2925,12 +2763,6 @@ def _renamed_exception_dest(
     old_bases: dict[str, tuple[str, ...]] | None = None,
     new_bases: dict[str, tuple[str, ...]] | None = None,
 ) -> str:
-    """Unique new exception whose leaf tokens contain the old leaf's tokens.
-
-    Used when a removed class has no same-leaf hit. Prefers the same base-class
-    chain and the module that received sibling classes. Empty when ambiguous
-    or unrelated.
-    """
     if not old_qual or "." not in old_qual:
         return ""
     old_classes = {qual for mod in old_index.values() for qual in mod.classes}
@@ -3302,7 +3134,6 @@ def _called_qual(
 
 
 def _class_base_map(mods: dict[str, _Mod]) -> dict[str, tuple[str, ...]]:
-    """Qualname -> resolved base class names, computed once per wheel index."""
     classes = {qual for mod in mods.values() for qual in mod.classes}
     bases: dict[str, tuple[str, ...]] = {}
     for mod in mods.values():
@@ -3341,12 +3172,6 @@ def _base_return_classes(
 
 
 def _class_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
-    """Container/model kinds for classes, following every same-wheel base.
-
-    Re-export paths (``from pkg import SeqBase`` → ``pkg.SeqBase``) resolve to
-    the defining class before ancestry is walked. Bases outside this wheel are
-    ignored unless their tail is a known sequence/mapping/model name.
-    """
     bases = _class_base_map(mods)
     kinds: dict[str, str] = {}
     pending = set(bases)
@@ -3388,8 +3213,6 @@ def _class_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
             for qual in pending:
                 kinds[qual] = ""
             break
-    # Annotation aliases (``from pkg import Gens`` → ``pkg.Gens``) need the
-    # same kind as the defining class for Union member checks.
     for mod in mods.values():
         for local, target in mod.bindings.items():
             defining = _resolve_wheel_class(mods, target)
@@ -3405,7 +3228,6 @@ def _resolve_wheel_class(
     *,
     classes: set[str] | None = None,
 ) -> str:
-    """Defining class qualname in ``mods``, chasing package re-exports."""
     if not dotted:
         return ""
     if classes is None:
@@ -3514,7 +3336,6 @@ def _dotted(mod: _Mod, node: ast.AST | None) -> str:
 
 
 def _return_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
-    """``dict`` / ``list`` for containers; ``model`` / ``object`` for attribute shapes."""
     classes = _class_kinds(mods)
     hints: dict[str, set[str]] = {}
     supers: dict[str, tuple[str, str]] = {}
@@ -3562,8 +3383,6 @@ def _return_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
                 changed = True
         if not changed:
             break
-    # Subclass.method that only exists on a base still needs a return kind so
-    # ``Client.generate`` compares against ``BaseClient.generate``.
     for child_qual, base_qual in _method_owners(mods).items():
         if kinds.get(child_qual):
             continue
@@ -3574,7 +3393,6 @@ def _return_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
 
 
 def _class_return_kind(dotted: str, classes: dict[str, str]) -> str:
-    """Kind of a constructed class, including plain attribute-shaped types."""
     if not dotted:
         return ""
     if dotted in classes:
@@ -3589,10 +3407,6 @@ def _class_return_kind(dotted: str, classes: dict[str, str]) -> str:
 def _prefer_kind(current: str, new: str) -> str:
     if not new:
         return current
-    # Prefer sequence over mapping when a list-of-dicts is both. Bare
-    # ``object`` must not outrank a container: Union/body hints often mix a
-    # sequence class with an attribute-shaped sibling, and response_shape
-    # needs the container kind to fire. ``model`` still outranks containers.
     rank = {"object": 1, "dict": 2, "list": 3, "model": 4}
     if rank.get(new, 0) >= rank.get(current, 0):
         return new
@@ -3690,13 +3504,11 @@ def _expr_kinds(
     if isinstance(node, ast.IfExp):
         return _expr_kinds(mod, node.body, assigns, classes) | _expr_kinds(mod, node.orelse, assigns, classes)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        # ``X | Y`` union: container when any non-stream member is one.
         return _union_expr_kinds(mod, _union_members(node), assigns, classes)
     if isinstance(node, ast.Subscript):
         union_args = _typing_union_args(mod, node)
         if union_args is not None:
             return _union_expr_kinds(mod, union_args, assigns, classes)
-        # ``list[Row]`` / ``Dict[str, T]``: the container, not only the parameter.
         outer = _expr_kinds(mod, node.value, assigns, classes)
         if outer:
             return outer
@@ -3734,7 +3546,6 @@ def _expr_kinds(
 
 
 def _typing_union_args(mod: _Mod, node: ast.Subscript) -> list[ast.AST] | None:
-    """Members of ``Union[...]`` / ``Optional[...]``, else None."""
     head = _annotation_head(mod, node.value)
     if head == "Optional":
         return [node.slice]
@@ -3751,7 +3562,6 @@ def _annotation_head(mod: _Mod, node: ast.AST) -> str:
 
 
 def _union_members(node: ast.AST) -> list[ast.AST]:
-    """Flatten ``A | B | C`` into member nodes."""
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         return _union_members(node.left) + _union_members(node.right)
     return [node]
@@ -3763,7 +3573,6 @@ def _union_expr_kinds(
     assigns: dict[str, list[ast.AST]],
     classes: dict[str, str],
 ) -> set[str]:
-    """Union/Optional kinds: container if any non-stream member is one."""
     containers: set[str] = set()
     others: set[str] = set()
     for member in members:
@@ -3778,7 +3587,6 @@ def _union_expr_kinds(
             elif kind in _TYPED_KINDS or kind.startswith("fn:"):
                 others.add(kind)
     if containers:
-        # Prefer sequence when both a list and a mapping appear.
         if "list" in containers:
             return {"list"}
         return {"dict"}
@@ -3786,7 +3594,6 @@ def _union_expr_kinds(
 
 
 def _is_stream_type(mod: _Mod, node: ast.AST) -> bool:
-    """Names that look like streams / iterators / generators."""
     dotted = _dotted(mod, node)
     if not dotted and isinstance(node, ast.Subscript):
         dotted = _dotted(mod, node.value)
@@ -3800,8 +3607,6 @@ def _is_stream_type(mod: _Mod, node: ast.AST) -> bool:
 
 
 def _dynamic_attr_object_kind(node: ast.Call) -> str:
-    """``type(name, bases, {fields})()`` / ``SimpleNamespace(...)`` → object."""
-    # Instantiation of a dynamic class: ``type(...)()``.
     if isinstance(node.func, ast.Call):
         built = _type_build_attr_kind(node.func)
         if built:
@@ -3813,7 +3618,6 @@ def _dynamic_attr_object_kind(node: ast.Call) -> str:
 
 
 def _type_build_attr_kind(node: ast.Call) -> str:
-    """``type("Rows", (), {"items": ...})`` with string keys → attribute object."""
     if not _call_name_is(node.func, "type") or len(node.args) < 3:
         return ""
     namespace = node.args[2]
@@ -3846,7 +3650,6 @@ def _call_name_is(func: ast.AST, name: str) -> bool:
 
 
 def _constructed_return_kind(mod: _Mod, func: ast.AST, classes: dict[str, str]) -> str:
-    """``Rows()`` / ``Reply()`` → attribute object when the class is not a container."""
     dotted = _dotted(mod, func)
     if not dotted:
         return ""

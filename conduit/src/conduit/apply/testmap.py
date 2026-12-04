@@ -1,11 +1,3 @@
-"""Per-test line hit map for targeted apply retries.
-
-Built during the baseline run (optional). Maps ``source file + line`` to pytest
-node ids so apply can retest only the tests that cover a rewrite. Collection
-uses a small pytest plugin + line tracer (same idea as ``covered.py``). When
-collection fails or the map is empty, callers fall back to the full suite.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -114,10 +106,8 @@ del _conduit_chain
 
 @dataclass
 class LineHitMap:
-    """``rel_path -> line -> frozenset of pytest node ids``."""
 
     lines: dict[str, dict[int, set[str]]] = field(default_factory=dict)
-    #: True when a recorder process wrote hits (collection did not silently fail).
     collected: bool = False
 
     def tests_for_lines(self, path: str, linenos: set[int]) -> set[str]:
@@ -128,7 +118,6 @@ class LineHitMap:
         return found
 
     def tests_for_changes(self, changes: dict[str, set[int]]) -> list[str]:
-        """Node ids covering any of the changed lines, sorted for stability."""
         found: set[str] = set()
         for path, linenos in changes.items():
             found.update(self.tests_for_lines(path, linenos))
@@ -158,7 +147,6 @@ class LineHitMap:
 
 @contextmanager
 def collecting(cwd: Path, rels: list[str], env: dict[str, str]) -> Iterator[LineHitMap]:
-    """Configure ``env`` to record per-test line hits for ``rels`` under ``cwd``."""
     result = LineHitMap()
     if not rels:
         yield result
@@ -175,7 +163,6 @@ def collecting(cwd: Path, rels: list[str], env: dict[str, str]) -> Iterator[Line
         env["PYTHONPATH"] = os.pathsep.join(
             part for part in (str(home), env.get("PYTHONPATH", "")) if part
         )
-        # Load the plugin by module path on PYTHONPATH.
         env["PYTEST_ADDOPTS"] = (
             env.get("PYTEST_ADDOPTS", "") + " -p conduit_testmap_plugin"
         ).strip()
@@ -195,7 +182,6 @@ def collecting(cwd: Path, rels: list[str], env: dict[str, str]) -> Iterator[Line
 
 
 def python_sources(root: Path, *, limit: int = 400) -> list[str]:
-    """Shallow list of project ``.py`` files to watch (tests skipped)."""
     skip = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", "node_modules", ".tox"}
     found: list[str] = []
     for path in sorted(root.rglob("*.py")):
@@ -203,7 +189,6 @@ def python_sources(root: Path, *, limit: int = 400) -> list[str]:
             continue
         rel = path.relative_to(root).as_posix()
         if rel.startswith("tests/") or "/tests/" in rel or rel.startswith("checks/"):
-            # Still watch non-test app modules; tests themselves are not rewrite targets.
             continue
         found.append(rel)
         if len(found) >= limit:
@@ -212,7 +197,6 @@ def python_sources(root: Path, *, limit: int = 400) -> list[str]:
 
 
 def changed_line_numbers(original: str, current: str) -> set[int]:
-    """1-based line numbers that differ in ``current`` vs ``original``."""
     import difflib
 
     old, new = original.splitlines(), current.splitlines()
@@ -232,7 +216,6 @@ _IMPORT = re.compile(
 
 
 def importing_test_files(root: Path, modules: set[str]) -> list[str]:
-    """Pytest node prefixes (``path::``) for test files that import ``modules``."""
     if not modules:
         return []
     wanted = {name.split(".")[0] for name in modules if name}
@@ -259,7 +242,6 @@ def importing_test_files(root: Path, modules: set[str]) -> list[str]:
 
 
 def module_names_for_paths(paths: set[str]) -> set[str]:
-    """Top-level module names for rewritten ``.py`` paths."""
     names: set[str] = set()
     for path in paths:
         rel = path.replace("\\", "/")
