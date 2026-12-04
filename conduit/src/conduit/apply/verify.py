@@ -15,8 +15,6 @@ from conduit.apply.scratch import _SCRATCH_IGNORE, scratch_file_overlay, scratch
 
 log = logging.getLogger("conduit.apply.verify")
 
-#: File-scoped recheck options for ``_breaks_listed`` (kept off the call signature
-#: so existing monkeypatches that pin keyword args keep working).
 _RECHECK_OPTS: ContextVar[dict[str, Any] | None] = ContextVar("conduit_recheck_opts", default=None)
 
 
@@ -45,20 +43,6 @@ def remaining_breaks(
     original: str | None = None,
     file_scoped: bool = True,
 ) -> list[tuple[str, str]]:
-    """``(finding, symbol)`` pairs impact still reports for the original site or the rewritten span.
-
-    When ``file_scoped`` (default), avoids a whole-tree ``copytree``: stages
-    ``patched`` on the existing tree (restored after), builds a one-file overlay
-    for the service-map scan, and reuses a cached release diff across rechecks.
-
-    When ``span`` is set (1-based, inclusive), only hits inside that span count:
-    the original expression if the rewrite left it there, plus breaks the
-    rewrite itself introduced (removed names, dropped parameters, and so on).
-    Same-expression hits elsewhere in the file are sibling sites and are not
-    remaining breaks of *this* site. When ``span`` is omitted, a same-path hit
-    still counts if it shares the original expression (or line when expression
-    is empty), so callers without a span keep the older whole-file check.
-    """
     if original is None:
         try:
             original = (root / site.path).read_text(encoding="utf-8")
@@ -104,7 +88,6 @@ def _remaining_breaks_scoped(
     allow_network: bool,
     original: str,
 ) -> list[tuple[str, str]]:
-    """File-scoped recheck without copying the whole tree."""
     rel = site.path.replace("\\", "/")
     target = root / site.path
     previous: str | None
@@ -126,8 +109,6 @@ def _remaining_breaks_scoped(
                 }
             )
             try:
-                # Pass the full tree (with the patch staged) so sibling reads and
-                # monkeypatched rechecks still see the rest of the consumer.
                 return _breaks_listed(
                     root,
                     site,
@@ -172,9 +153,6 @@ def _breaks_listed(
     map_root = overlay if overlay is not None else root
     t_map = time.perf_counter()
     with types_from(typed):
-        # Pass the site's dependency so unclassified SDKs (no evidence pack) still
-        # produce chains — including ast.Store monkeypatch targets — matching
-        # ``conduit impact --dep``.
         service_map, _blast = build_service_map(
             map_root, service=dep or None, only_rels=only_rels
         )
@@ -207,8 +185,6 @@ def _breaks_listed(
                 continue
             same = (hit.expr == want_expr) if want_expr else hit.line == site.line
             inside = span is not None and span[0] <= hit.line <= span[1]
-            # Span-scoped recheck: sibling same-expr uses in other functions are
-            # their own sites. Without a span, keep same-expr matching.
             if inside or (span is None and same):
                 text = (f"{hit_path}:{hit.line} {hit.expr}: {item.change}", item.symbol)
                 if text not in found:

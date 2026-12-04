@@ -19,7 +19,6 @@ DROPPED: ContextVar[dict[str, Any] | None] = ContextVar("conduit_dropped", defau
 
 
 def splat_record_field(expr: str) -> tuple[str, str] | None:
-    """Parse ``Record.field → call`` splat attribution into ``(Record, field)``."""
     if "→" not in (expr or ""):
         return None
     left = expr.split("→", 1)[0].strip()
@@ -32,13 +31,6 @@ def splat_record_field(expr: str) -> tuple[str, str] | None:
 
 
 def delete_record_field(source: str, line: int, field: str) -> tuple[str, tuple[int, int]]:
-    """Remove the class-body field declaration at ``line`` naming ``field``.
-
-    Uses the ``AnnAssign`` / ``Assign`` span (multi-line defaults and a trailing
-    comment on the last line included). When the class body would become empty,
-    inserts ``pass``; a remaining docstring alone is left as-is. Returns the
-    patched source and the 1-based span that replaced the declaration.
-    """
     from conduit.apply.context import class_body_field_span
 
     span = class_body_field_span(source, line)
@@ -83,11 +75,6 @@ def record_field_use_sites(
     skip_path: str = "",
     skip_lines: tuple[int, int] | None = None,
 ) -> list[str]:
-    """Other repo uses of ``record.field`` that block silent deletion.
-
-    Reports attribute reads (``params.field``) and constructor keywords
-    (``Record(field=...)``), as ``path:line <code>``.
-    """
     found: list[str] = []
     skip = skip_path.replace("\\", "/")
     for path in sorted(root.rglob("*.py")):

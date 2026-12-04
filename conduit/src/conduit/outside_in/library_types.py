@@ -58,14 +58,8 @@ _DEPTH = 8
 # Cap retained distribution ASTs. Each entry can hold hundreds of modules; an
 # unbounded map of "tops" (including mis-resolved names) was the OOM source.
 _MAX_CACHED_DISTS = 8
-#: Bound on nested ``_define`` calls. Alias expansion can mint a new qualname
-#: on every step; without a cap that chain raises RecursionError and impact
-#: exits instead of reporting the diff.
 _MAX_DEFINE_DEPTH = 48
-#: Per top-level type walk: stop and treat the type as unknown once this many
-#: nodes have been charged (cycle or huge SDK surface).
 _MAX_WALK_NODES = 8_000
-#: Wall-clock budget for one eager fact extract over a distribution.
 _MAX_EXTRACT_SECONDS = 2.0
 _FIXTURE_WHEELS = (
     Path(__file__).resolve().parents[3] / "fixtures" / "impact" / "wheels",
@@ -153,11 +147,7 @@ class LibraryTypes:
         self._defining: set[str] = set()
         self._ctor_args: dict[tuple[str, str], str] = {}
         self._extracting = False
-        #: Distributions whose modules are on the stack. Evicting one mid-extract
-        #: drops its AST and the next lookup parses it again, which recurses
-        #: until the interpreter raises RecursionError.
         self._loading: set[str] = set()
-        #: Nested public walk depth. Budget resets only at the outermost call.
         self._walk_depth = 0
         self._walk_nodes = 0
         self._walk_limit = _MAX_WALK_NODES
@@ -191,12 +181,6 @@ class LibraryTypes:
             mod.bindings.clear()
 
     def _evict_dist(self, top: str, *, force: bool = False) -> None:
-        """Free one distribution's ASTs; allow a later re-parse if needed.
-
-        A distribution currently being loaded stays unless ``force`` (the
-        extract just finished and facts are already stored). Dropping it
-        mid-extract makes the next lookup start that extract again.
-        """
         if top in self._loading and not force:
             return
         mods = self._dist.pop(top, None)
@@ -225,7 +209,6 @@ class LibraryTypes:
                 break
 
     def _begin_walk(self, *, nodes: int = _MAX_WALK_NODES, seconds: float | None = None) -> None:
-        """Start a budgeted type walk. Nested walks share the outer budget."""
         if self._walk_depth == 0:
             self._walk_nodes = 0
             self._walk_limit = nodes
@@ -247,7 +230,6 @@ class LibraryTypes:
         return True
 
     def _charge(self) -> bool:
-        """Consume one walk node. False when the budget is exhausted (unknown)."""
         if self._walk_depth == 0:
             return True
         self._walk_nodes += 1
@@ -499,8 +481,6 @@ class LibraryTypes:
         qualname = self._resolve_alias(qualname)
         if not qualname or qualname in self._defining:
             return None
-        # Each step can be a brand-new qualname, so the set above never repeats.
-        # Stop and treat the type as unknown instead of overflowing the stack.
         if len(self._defining) >= _MAX_DEFINE_DEPTH or not self._charge():
             return None
         self._defining.add(qualname)
@@ -627,7 +607,6 @@ class LibraryTypes:
             return set()
         if seen is None:
             seen = set()
-        # Stable identity within this parse forest — do not re-enter a node.
         marker = id(node)
         if marker in seen:
             return set()
@@ -879,8 +858,6 @@ class LibraryTypes:
         top = (top or "").strip()
         if not top:
             return {}
-        # Re-entering the load that is already on the stack (a base or return
-        # type points back at us) must not start a second extract.
         if top in self._loading:
             cached = self._dist.get(top)
             return cached or {}
@@ -1367,11 +1344,6 @@ def _exact_version(pin: str) -> bool:
 
 
 def _installed_root(top: str) -> Path | None:
-    """Locate an importable distribution without importing its code.
-
-    ``find_spec`` can raise for a broken install or hostile metadata. Impact
-    must degrade to unknown rather than crash the whole run.
-    """
     try:
         import importlib.util
 

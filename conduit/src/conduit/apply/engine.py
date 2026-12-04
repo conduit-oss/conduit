@@ -147,14 +147,8 @@ class ApplyConfig:
     #: Per-test outcomes on the PR's base state; tests that failed there do not
     #: count against a rewrite (see ``conduit.apply.testrun``).
     baseline: Baseline | None = None
-    #: Wall-clock budget for the whole apply. When hit, partial work is kept and
-    #: the report is still produced with ``status: "timeout"``.
     time_limit_seconds: float | None = None
-    #: When True (default), retry loops use the baseline line-hit map to run only
-    #: tests that cover changed lines. The final verdict always uses the full suite.
     targeted_tests: bool = True
-    #: path -> every impact line in this apply. An import-site rewrite must not
-    #: edit another site's line; those keep their own prompt.
     site_lines: dict[str, frozenset[int]] = field(default_factory=dict)
 
 
@@ -181,14 +175,9 @@ class ApplyReport:
     flaky: list[str] = field(default_factory=list)
     #: Set when the traced run failed and the pass/fail run did not.
     trace_note: str = ""
-    #: Why the test command never started (exit 126/127 or spawn error). Empty when
-    #: the suite actually ran. Kept rewrites stay unverified / not covered.
     suite_blocked: str = ""
-    #: True when ``time_limit_seconds`` stopped the run; partial edits are kept.
     timed_out: bool = False
-    #: ``"timeout"`` when timed out; otherwise empty (success/failure from sites).
     status: str = ""
-    #: How the last non-final ``_check`` chose tests: ``full`` or ``targeted``.
     test_scope: str = ""
 
     @property
@@ -380,8 +369,6 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 break
             ok, output = _check(config, scratch, report, lines, accepted=accepted, originals=originals, final=False)
             if report.suite_blocked:
-                # Command never started (or baseline already couldn't): keep
-                # rewrites, do not model-retry or bisect.
                 failure = ""
                 break
             if ok or not accepted:
@@ -400,8 +387,6 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             if _absorb_blocked_import(output, report, scratch, originals, accepted, slots, lines, stashed):
                 failure = ""
                 break
-            # Collection/load ImportError for a module the rewrite did not add:
-            # keep the edits, do not model-retry or revert.
             if _import_failure_only(output) and not _rewrite_introduced_missing(output, accepted, originals):
                 failure = ""
                 break
@@ -417,8 +402,6 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 and not _import_failure_only(output)
             ):
                 # The only rewrite is the only place the failure can sit.
-                # Import/collection failures are handled above: do not pin them
-                # on the lone rewrite when the suite cannot load.
                 blamed = list(accepted)
             if not blamed or _round == config.settings.max_attempts:
                 break
@@ -451,7 +434,6 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
         if not report.timed_out:
             _retry_routed(work, client, report, originals, texts_of, slots)
             _drop_traced_reads(work, report, originals, texts_of, slots)
-        # Final verdict: always the full suite. Targeted runs only guide retries.
         if accepted and not report.suite_blocked and not report.timed_out:
             _final_recheck(config, scratch, report, originals, texts_of, slots, accepted, work, client)
         if accepted and not report.suite_blocked and not report.timed_out:
@@ -486,7 +468,6 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                     failure = ""
                 else:
                     if ok and accepted and _final_recheck(config, scratch, report, originals, texts_of, slots, accepted, work, client) and accepted:
-                        # A rewrite that leaned on a reverted one was dropped too: confirm the rest again.
                         ok, output = _check(
                             config, scratch, report, lines, accepted=accepted, originals=originals, final=True
                         )
@@ -510,7 +491,6 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             why = _why_when_uncalled(accepted, key) or done.why
             site = accepted[key]["site"]
             if report.suite_blocked or report.timed_out:
-                # Suite never ran / apply stopped: keep the rewrite, never verified.
                 note = report.suite_blocked or (
                     "skipped: apply budget exhausted; rewrite not verified"
                 )
@@ -591,7 +571,6 @@ class _Lines:
 
 
 def _mark_suite_blocked(report: ApplyReport, output: str, exit_code: int | None = None) -> bool:
-    """Record ``suite_blocked`` when the test command never started. True if so."""
     if not command_could_not_run(exit_code=exit_code, output=output):
         return False
     report.suite_blocked = report.suite_blocked or command_could_not_run_note(output)
@@ -601,7 +580,6 @@ def _mark_suite_blocked(report: ApplyReport, output: str, exit_code: int | None 
 
 
 def _mark_timed_out(config: ApplyConfig, started: float, report: ApplyReport) -> bool:
-    """True when the wall-clock budget is spent; stamps the report once."""
     limit = config.time_limit_seconds
     if limit is None or limit <= 0:
         return False
@@ -624,7 +602,6 @@ def _targeted_command(
     accepted: dict[int, dict[str, Any]],
     originals: dict[str, str],
 ) -> tuple[str | None, str]:
-    """Narrowed pytest command for retry loops, or ``(None, reason)`` to use full."""
     if not config.targeted_tests:
         return None, "disabled"
     cov = _line_hits(config)
@@ -661,19 +638,6 @@ def _check(
     originals: dict[str, str] | None = None,
     final: bool = True,
 ) -> tuple[bool, str]:
-    """Run the tests without the line recorder.
-
-    Pass/fail matches the baseline, which is also recorded without it. A tracer
-    on only one of the two runs makes a tight timing test fail after the fix
-    and pass on the base. Executed lines are a separate run (see ``_cover``) and
-    do not decide this result. Without a baseline, the exit code decides. With
-    one, only failures that did not already happen on the base count. When the
-    command never starts (exit 126/127 or spawn error), ``suite_blocked`` is set
-    and the caller must keep rewrites rather than revert them.
-
-    Retry loops may pass ``final=False`` to run a targeted subset from the
-    baseline line-hit map. The final verdict always uses the full suite.
-    """
     del lines  # executed lines are recorded later, on their own run
     env = dict(os.environ)
     command = config.test_cmd or ""
@@ -697,8 +661,6 @@ def _check(
         if _mark_suite_blocked(report, run.output, run.exit_code):
             report.preexisting = []
             return False, run.output
-        # Targeted runs are incomplete vs the baseline; judge only new failures
-        # among the tests that actually ran (ignore "missing" from the full map).
         verdict = judge(run, config.baseline)
         report.preexisting = verdict.preexisting
         if scope.startswith("targeted"):
@@ -769,7 +731,6 @@ def _failed_to_load(output: str, path: str) -> bool:
     name = path.replace("\\", "/").rsplit("/", 1)[-1]
     if name not in (output or "") and path not in (output or ""):
         return False
-    # Same bucket as the inventory imports gate: suite/module load failures.
     return is_imports_failure(output)
 
 
@@ -1097,7 +1058,6 @@ def _held_back_imports(
 ) -> list[tuple[str, int, str]]:
     """Needs-human sites whose file still imports a name the change removes, when
     ``output`` is that import failing to load. Each item is ``(path, line, name)``."""
-    # Imports-stage failures: collection/load errors and inventory-gate feedback.
     if not output or not is_imports_failure(output):
         return []
     found: list[tuple[str, int, str]] = []
@@ -1131,7 +1091,6 @@ _MISSING_NAME = re.compile(r"cannot import name ['\"](\w+)['\"]")
 
 
 def _missing_import_names(output: str) -> set[str]:
-    """Module / symbol names a collection or import error reports as missing."""
     found: set[str] = set()
     for match in _MISSING_MODULE.finditer(output or ""):
         raw = (match.group(1) or match.group(2) or "").strip()
@@ -1149,12 +1108,6 @@ def _rewrite_introduced_missing(
     accepted: dict[int, dict[str, Any]],
     originals: dict[str, str] | None = None,
 ) -> bool:
-    """True when a missing import name appears in a rewrite but not the original file.
-
-    An optional test-extra ``ModuleNotFoundError`` (for example in ``conftest``)
-    that the rewrite never mentioned is False: keep the rewrite. A rewrite that
-    invented ``from missing_pkg import X`` and then fails to import it is True.
-    """
     missing = _missing_import_names(output)
     if not missing:
         return False
@@ -1228,7 +1181,6 @@ def _names_removed_class(site: ImpactSite) -> bool:
 
 
 def _site_lines_by_path(sites: list[ImpactSite]) -> dict[str, frozenset[int]]:
-    """Map each path to the impact lines applied in this run."""
     grouped: dict[str, set[int]] = {}
     for site in sites:
         grouped.setdefault(site.path, set()).add(site.line)
@@ -1236,10 +1188,6 @@ def _site_lines_by_path(sites: list[ImpactSite]) -> dict[str, frozenset[int]]:
 
 
 def _one_per_function(root: Path, sites: list[ImpactSite]) -> tuple[dict[int, str], dict[int, str]]:
-    """The rewrite replaces a whole function and the recheck covers its span,
-    so one site per enclosing function *and removed symbol* is enough; the
-    rest of that same symbol point at it. Different symbols in the same
-    function must not collapse — the lead's recheck only verifies its own."""
     first: dict[tuple[str, int, str], ImpactSite] = {}
     covered: dict[int, str] = {}
     texts: dict[int, str] = {}
@@ -1270,7 +1218,6 @@ def _expr_matches(text: str, needle: str) -> bool:
 
 
 def _lines_with_expr(source: str, expr: str) -> list[int]:
-    """1-based lines whose AST still carries ``expr`` (call/attr/name/import)."""
     needle = (expr or "").strip()
     if not needle:
         return []
@@ -1310,11 +1257,6 @@ def _lines_with_expr(source: str, expr: str) -> list[int]:
 
 
 def _relocate(root: Path, site: ImpactSite, text: str) -> ImpactSite | None:
-    """Earlier written fixes shift lines: find the site's original line text again.
-
-    When the line text is gone (or never recorded), fall back to the site's
-    expression so a call is not skipped just because an import line above moved.
-    """
     try:
         source = (root / site.path).read_text(encoding="utf-8")
     except OSError:
@@ -1331,7 +1273,6 @@ def _relocate(root: Path, site: ImpactSite, text: str) -> ImpactSite | None:
 
 
 def _import_statements_only(function_source: str) -> str:
-    """Keep only top-level import statements from a model ``function_source``."""
     text = textwrap.dedent((function_source or "").strip("\n"))
     if not text.strip():
         return ""
@@ -1353,14 +1294,6 @@ def _import_statements_only(function_source: str) -> str:
 
 
 def _clamp_import_site_edit(pack: ContextPack, edit: ModelEdit, config: ApplyConfig) -> ModelEdit:
-    """Import sites may only change their import span; drop swallowed call edits.
-
-    When ``function_source`` mixes import statements with other code (a whole-file
-    rewrite), keep only the imports. A deliberate non-import replacement of the
-    span (delete, or a shim like ``Name = object``) is left alone.
-    ``line_edits`` that hit another impact site's line are dropped so that call
-    keeps its own prompt; annotation-only line_edits with no peer site still apply.
-    """
     if pack.function_name or not is_import_span(
         pack.full_source, pack.function_start_line, pack.function_end_line
     ):
@@ -1372,7 +1305,6 @@ def _clamp_import_site_edit(pack: ContextPack, edit: ModelEdit, config: ApplyCon
     peers.discard(pack.site.line)
     kept_edits = tuple(item for item in edit.line_edits if item[0] not in peers)
     if whole_file:
-        # Whole-file answer: do not also rewrite calls via line_edits.
         kept_edits = ()
     return ModelEdit(function_source=clamped, new_imports=edit.new_imports, line_edits=kept_edits)
 
@@ -1478,7 +1410,6 @@ def _apply_one(
                 feedback=feedback,
                 max_tokens=min(2048, remaining),
             )
-            # Inventory text repeats on every propose; charge it once against the site budget.
             charge = used
             if inv_tokens and inventory_charged:
                 charge = max(1, used - inv_tokens)
@@ -1606,14 +1537,6 @@ def _apply_splat_record_field(
     *,
     sink: dict[str, Any] | None = None,
 ) -> SiteResult | None:
-    """Delete a splat-attributed record field declaration with no model call.
-
-    Sites whose expr is ``Record.field → call`` (Fix F attribution) name a
-    class-body field that only existed to feed a removed callee keyword. When
-    the field is not read elsewhere, drop its ``AnnAssign`` / ``Assign`` span
-    deterministically and re-run the usual recheck. Other reads become
-    needs-human with those use sites listed.
-    """
     parsed = splat_record_field(site.expr)
     if parsed is None:
         return None
@@ -1929,14 +1852,6 @@ def _route_breaks(
     span: tuple[int, int],
     breaks: list[tuple[str, str]],
 ) -> list[tuple[str, str]]:
-    """Hand a finding that belongs to another site's rewrite back to that site.
-
-    A finding about *this* site's expression inside the rewritten span stays
-    here. A finding about another batch site's symbol — even when that other
-    site shares this function — is deferred so a correct lead hunk is kept.
-    A finding in a helper this batch did not rewrite stays here too, so the
-    caller still has to stop passing the value on.
-    """
     routes = config.routes
     if routes is None:
         return breaks
@@ -1963,7 +1878,6 @@ def _route_breaks(
 
 
 def _finding_matches_site(site: ImpactSite, text: str, symbol: str = "") -> bool:
-    """True when a recheck finding is about this site's symbol or expression."""
     if symbol and site.symbol and symbol == site.symbol:
         return True
     expr = (site.expr or "").strip()
@@ -1988,7 +1902,6 @@ def _finding_owner(
         return None
     path, line = located
     inside = _path_match(path, site.path) and span[0] <= line <= span[1]
-    # Own-symbol findings inside this span stay with the site under check.
     if inside and _finding_matches_site(site, text, symbol):
         return None
     for key, sink in routes.accepted.items():
@@ -1998,7 +1911,6 @@ def _finding_owner(
         site_path = other.path.replace("\\", "/")
         if not _path_match(path, site_path):
             continue
-        # Inside a shared span: only hand off findings about the other symbol.
         if inside and not _finding_matches_site(other, text, symbol):
             continue
         body = patched if _path_match(path, site.path) else _read(root / other.path)
@@ -2440,14 +2352,6 @@ def _unfixed_feeder(
     upfront: bool = False,
     consumer: ImpactSite | None = None,
 ) -> str:
-    """Reason text when a site this one depends on ended needs-human; else empty.
-
-    ``upfront``: checked before the rewrite, which then does not happen.
-
-    A feeder that failed only because of this consumer's lines (or other
-    not-yet-fixed peers) is not a hard block — that is mutual ordering
-    pressure; each correct hunk is still attempted in turn.
-    """
     routes = work.routes if work is not None else None
     if routes is None:
         return ""
@@ -2483,7 +2387,6 @@ def _feeder_blocked_only_by_peers(
     routes: _RouteState,
     feeder_key: int,
 ) -> bool:
-    """True when the feeder's needs-human reason cites only peer sites' lines."""
     message = feeder.error or feeder.why or ""
     if "rewrite still breaks" not in message and "still uses" not in message:
         return False
@@ -2504,7 +2407,6 @@ def _peer_site_lines(
     feeder_key: int,
     consumer: ImpactSite | None,
 ) -> set[tuple[str, int]]:
-    """Lines owned by not-yet-accepted peers (upcoming, pending, or the consumer)."""
     out: set[tuple[str, int]] = set()
     if consumer is not None:
         out.add((consumer.path.replace("\\", "/"), consumer.line))
@@ -2551,7 +2453,6 @@ def _accepted_owner(
         return None
     site = accepted[key]["site"]
     inside = _path_match(located[0], path) and span[0] <= located[1] <= span[1]
-    # Own-symbol finding inside this span stays here.
     if inside and _finding_matches_site(site, text, symbol):
         return None
     for other, sink in accepted.items():
@@ -2848,12 +2749,6 @@ def _upcoming_owner(
     text: str,
     symbol: str = "",
 ) -> int | None:
-    """The not-yet-rewritten site whose function holds this finding, if any.
-
-    Outside this span, location in the other's function is enough (masked reads
-    in a helper, sibling same-expr sites). Inside a shared span, only findings
-    about another site's symbol are handed off; own-symbol findings stay here.
-    """
     located = _finding_at(text)
     if located is None:
         return None
@@ -2953,7 +2848,6 @@ def _with_earlier(message: str, current: list[str], earlier: list[str]) -> str:
 
 
 def _with_return_shape_hint(message: str, pack: ContextPack) -> str:
-    """Append attribute names when a return-shape break still lacks them in feedback."""
     shape = {}
     if isinstance(pack.release_diff, dict):
         raw = pack.release_diff.get("return_shape")
@@ -2966,7 +2860,6 @@ def _with_return_shape_hint(message: str, pack: ContextPack) -> str:
         pack.full_source, pack.function_start_line, pack.function_end_line
     )
     if not consumes:
-        # Nested paths only belong in feedback for sites that index the result.
         fields = [item for item in fields if "[" not in item]
     if not fields:
         return message
@@ -2987,12 +2880,6 @@ def _with_return_shape_hint(message: str, pack: ContextPack) -> str:
 def _reject_incomplete_return_shape(
     pack: ContextPack, patched: str, span: tuple[int, int]
 ) -> None:
-    """Require nested return_shape paths when the note publishes them.
-
-    Only for sites whose original span consumes the call result (attribute or
-    subscript on the call / a name bound from it). Alias lines, bare
-    ``return <call>`` pass-throughs, and assignment targets are skipped.
-    """
     if not span_consumes_call_result(
         pack.full_source, pack.function_start_line, pack.function_end_line
     ):
@@ -3020,13 +2907,6 @@ def _reject_incomplete_return_shape(
 def _reject_missing_stored_methods(
     pack: ContextPack, patched: str, span: tuple[int, int]
 ) -> None:
-    """Reject storing a replacement that lacks methods dependents still call.
-
-    When the flagged site assigns a removed resource into a name / attribute /
-    dict key and the repo calls ``.method`` on that stored value elsewhere,
-    the rewrite must store an owner that exposes those methods (for example
-    ``client.chat.completions`` has ``create``; bare ``client`` does not).
-    """
     methods = pack.release_diff.get("dependent_methods") if isinstance(pack.release_diff, dict) else None
     if not isinstance(methods, list) or not methods:
         return
@@ -3132,14 +3012,6 @@ def _return_path_covered(block: str, path: str) -> bool:
 
 
 def _drop_fresh_literal_kwargs(pack: ContextPack, patched: str, span: tuple[int, int]) -> str:
-    """Remove invented optional kwargs the old call never passed.
-
-    Drops fresh ``ast.Constant`` values and invented ``Name.attr`` enum-style
-    class attributes that are not public class attributes of ``Name`` on the
-    target SDK. Only when return-shape guidance is in play (removed→candidate or
-    ``response_shape``): other rewrite classes use deliberate bad kwargs in
-    retry tests and must keep them for feedback.
-    """
     import ast
 
     shape = pack.release_diff.get("return_shape") if isinstance(pack.release_diff, dict) else None
@@ -3196,10 +3068,8 @@ def _drop_fresh_literal_kwargs(pack: ContextPack, patched: str, span: tuple[int,
     if not edits:
         return patched
     lines = patched.splitlines(keepends=True)
-    # Apply from the bottom so earlier offsets stay valid within a line.
     for start, end, col, end_col, text in sorted(edits, reverse=True):
         if start != end:
-            # Multi-line calls: replace the whole call span via unparse on one line.
             before = "".join(lines[: start - 1])
             after = "".join(lines[end:])
             indent = lines[start - 1][:col] if col <= len(lines[start - 1]) else ""
@@ -3211,7 +3081,6 @@ def _drop_fresh_literal_kwargs(pack: ContextPack, patched: str, span: tuple[int,
 
 
 def _is_invented_type_attr(value: ast.AST, dependency: str) -> bool:
-    """True when ``value`` is ``Name.attr`` and ``attr`` is not a class attribute of ``Name``."""
     import ast
 
     if not (
@@ -3224,11 +3093,6 @@ def _is_invented_type_attr(value: ast.AST, dependency: str) -> bool:
 
 
 def _sdk_class_has_attr(dependency: str, class_name: str, attr: str) -> bool:
-    """True when ``class_name.attr`` is a public class-body attribute on the target SDK.
-
-    Constructor parameters and ``self.`` instance fields do not count — only
-    assignments / annotated names on the class body itself.
-    """
     if not dependency or not class_name or not attr or attr.startswith("_"):
         return False
     import importlib
@@ -3263,7 +3127,6 @@ def _sdk_class_has_attr(dependency: str, class_name: str, attr: str) -> bool:
 
 
 def _call_constants_at_line(source: str, line: int) -> set[object]:
-    """Literal values passed on the call spanning ``line`` (1-based)."""
     import ast
 
     try:
@@ -3294,10 +3157,6 @@ def _call_constants_at_line(source: str, line: int) -> set[object]:
 
 
 def _sdk_inventory(site: ImpactSite, pack: ContextPack) -> tuple[list[str], list[str]]:
-    """``(allowlist, trimmed prompt inventory)`` for the installed target SDK.
-
-    Empty allowlist when the package is unavailable (gate off, no prompt section).
-    """
     related = [
         site.symbol,
         site.expr,
@@ -3322,11 +3181,6 @@ def _sdk_inventory(site: ImpactSite, pack: ContextPack) -> tuple[list[str], list
 def _reject_leftover_removed_symbol(
     site: ImpactSite, patched: str, span: tuple[int, int]
 ) -> None:
-    """Fail when the rewritten span still names the removed attribute (Load or Store).
-
-    Monkeypatch assignment targets (``ast.Store``) are included: leaving
-    ``pkg.Removed.method = ...`` while reporting the site fixed is rejected.
-    """
     if site.kind not in {"removed", "renamed"}:
         return
     want = (site.expr or "").strip()
@@ -3355,7 +3209,6 @@ def _reject_leftover_removed_symbol(
 
 
 def _exception_path_like(name: str) -> bool:
-    """True when a dotted name looks like an exception type path."""
     parts = [part for part in (name or "").split(".") if part]
     if not parts:
         return False
@@ -3368,7 +3221,6 @@ def _exception_path_like(name: str) -> bool:
 
 
 def _removed_exception_candidate(pack: ContextPack) -> str:
-    """Replacement listed by impact for a removed exception, if any."""
     site = pack.site
     if site.kind not in {"removed", "renamed", "moved"}:
         return ""
@@ -3386,12 +3238,6 @@ def _removed_exception_candidate(pack: ContextPack) -> str:
 
 
 def _reject_dropped_exception_candidate(pack: ContextPack, patched: str) -> None:
-    """Reject bare Exception / dropped names when impact listed an exception replacement.
-
-    When there is no candidate, existing behaviour is unchanged.
-    A use of the replacement counts when the new leaf appears as a ``Name`` or as
-    the last attribute of an ``ast.Attribute`` chain anywhere in the patched file.
-    """
     candidate = _removed_exception_candidate(pack)
     if not candidate:
         return
@@ -3425,7 +3271,6 @@ def _reject_dropped_exception_candidate(pack: ContextPack, patched: str) -> None
 
 
 def _name_and_attr_leaves(tree: ast.AST) -> set[str]:
-    """Simple names and trailing attribute segments under Load/Store contexts."""
     found: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Load, ast.Store)):
@@ -3438,7 +3283,6 @@ def _name_and_attr_leaves(tree: ast.AST) -> set[str]:
 
 
 def _except_type_leaves(node: ast.AST) -> set[str]:
-    """Simple names referenced by an ``except`` type expression."""
     found: set[str] = set()
     if isinstance(node, ast.Name):
         found.add(node.id)
@@ -3453,11 +3297,6 @@ def _except_type_leaves(node: ast.AST) -> set[str]:
 def _reject_missing_await(
     pack: ContextPack, patched: str, span: tuple[int, int]
 ) -> None:
-    """Fail when an async candidate is called without await inside ``async def``.
-
-    Sync callers are not required to insert ``await``. Calls wrapped in
-    ``asyncio.run`` / ``create_task`` / ``ensure_future`` count as handled.
-    """
     async_symbols = {
         str(item.get("symbol") or "").strip()
         for item in pack.candidates
@@ -3498,7 +3337,6 @@ def _signature_is_async(signature: str) -> bool:
 
 
 def _norm_candidate_path(text: str) -> str:
-    """Drop constructor argument lists so ``Pulse()`` and ``Pulse(x)`` match."""
     return re.sub(r"\([^)]*\)", "()", text)
 
 
@@ -3509,7 +3347,6 @@ def _matches_async_candidate(callee: str, async_symbols: set[str]) -> bool:
             return True
         leaf = name.rsplit(".", 1)[-1]
         if (callee == leaf or callee.endswith("." + leaf)) and leaf:
-            # Same method leaf and at least one shared non-leaf path token.
             tokens = {part for part in re.split(r"[.()]+\s*", name) if part and part != leaf}
             if any(token in callee for token in tokens):
                 return True
@@ -3562,10 +3399,6 @@ def _asyncio_helper(call: ast.Call) -> bool:
 
 
 def _reject_unknown_sdk_imports(pack: ContextPack, patched: str) -> None:
-    """Raise ``PatchError`` (imports stage) when the rewrite imports unknown SDK names.
-
-    No-op when ``sdk_allowlist`` is empty (package not installed / unavailable).
-    """
     allowlist = pack.sdk_allowlist
     if not allowlist:
         return
@@ -3583,14 +3416,12 @@ def _reject_unknown_sdk_imports(pack: ContextPack, patched: str) -> None:
 
 
 def _budget_exhausted_error(previous: str) -> str:
-    """Keep a prior gate/recheck reason when the site token budget is spent."""
     budget = "token budget exhausted for this site"
     prior = (previous or "").strip()
     if not prior:
         return budget
     if budget in prior:
         return prior
-    # Imports-stage (and other) findings must survive into needs-human, not be overwritten.
     return f"{prior}\n{budget}"
 
 

@@ -33,7 +33,6 @@ from conduit.apply.scratch import _SCRATCH_IGNORE, scratch_temp_parent
 from conduit.apply.testmap import LineHitMap, collecting, python_sources
 
 FAILING = ("failed", "error")
-#: Shell / OS exit codes when the test command never started.
 _SPAWN_EXIT = frozenset({126, 127})
 _SUMMARY = re.compile(r"^(FAILED|ERROR) (\S+)(?: - .*)?$", re.M)
 
@@ -44,14 +43,7 @@ def command_could_not_run(
     output: str = "",
     error: BaseException | None = None,
 ) -> bool:
-    """True when the test command never started (not a real test failure).
-
-    Exit 126 (not executable) and 127 (not found), plus spawn
-    ``FileNotFoundError`` / related ``OSError``. A normal failing suite
-    (exit 1 with assertion output) is False — even if the log mentions
-    ``not found``.
-    """
-    del output  # note helper uses stderr text; detection is by exit/spawn only
+    del output
     if error is not None:
         if isinstance(error, FileNotFoundError):
             return True
@@ -66,7 +58,6 @@ def command_could_not_run(
 
 
 def command_could_not_run_note(output: str = "", error: BaseException | None = None) -> str:
-    """JSON/report note: ``test command could not run: <first useful line>``."""
     line = ""
     for raw in (output or "").splitlines():
         text = raw.strip()
@@ -114,7 +105,6 @@ class Baseline:
     source: str
     outcomes: dict[str, str]
     ref: str | None = None
-    #: Per-test line hits from the baseline run (empty when collection was off/failed).
     line_hits: LineHitMap = field(default_factory=LineHitMap)
 
     @property
@@ -124,7 +114,6 @@ class Baseline:
 
     @property
     def command_unrunnable(self) -> bool:
-        """The baseline command never started (exit 126/127), so it cannot judge fixes."""
         return command_could_not_run(exit_code=self.exit_code)
 
     @property
@@ -271,10 +260,6 @@ def isolate_pytest(command: str, node: str) -> str | None:
 
 
 def select_pytest(command: str, nodes: list[str]) -> str | None:
-    """The same pytest command, running only ``nodes`` (ids or ``path::`` prefixes).
-
-    ``None`` when ``command`` is not pytest or ``nodes`` is empty / not selectable.
-    """
     cleaned = [node for node in nodes if node and ("::" in node or node.endswith(".py") or node.endswith("::"))]
     if "pytest" not in command or not cleaned:
         return None
@@ -361,13 +346,6 @@ def record_baseline(
     *,
     collect_line_hits: bool = True,
 ) -> Baseline:
-    """Run ``command`` on the base state, in a scratch copy so nothing in ``root`` changes.
-
-    Outcomes are recorded without a line tracer so timing-sensitive tests match
-    an uninstrumented run. When ``collect_line_hits`` is True (default), a second
-    pass builds the per-test line map for targeted apply retries; failures there
-    leave an empty map and apply falls back to the full suite.
-    """
     hits = LineHitMap()
     with tempfile.TemporaryDirectory(
         prefix="conduit-baseline-", dir=str(scratch_temp_parent(root))
@@ -377,9 +355,7 @@ def record_baseline(
         else:
             tree = Path(tmp) / "tree"
             shutil.copytree(root, tree, ignore=shutil.ignore_patterns(*_SCRATCH_IGNORE))
-        # Pass 1: pass/fail outcomes only (no tracer).
         run = run_tests(command, tree)
-        # Pass 2: optional per-test line map (outcomes ignored).
         if collect_line_hits:
             env = dict(os.environ)
             try:

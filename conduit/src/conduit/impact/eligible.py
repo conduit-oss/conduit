@@ -1,12 +1,3 @@
-"""Whether ``conduit impact --dep`` should analyze a package.
-
-Evidence classification (network I/O, DB-API, shipped specs) is a hint that
-a distribution is an outside service. It is not a gate. An explicit ``--dep``
-accepts any third-party PyPI name that is not the standard library, the
-repo's own packages, or common development-only tooling — including packages
-the repo never imports (true negative: empty impacts after the wheel diff).
-"""
-
 from __future__ import annotations
 
 import base64
@@ -16,8 +7,6 @@ from conduit.deps.manifests import read_text_lenient
 from conduit.outside_in.distributions import is_stdlib_module
 from conduit.outside_in.specs import normalize_dist
 
-# Development-only tooling, stored encoded so ``conduit/src`` package-name
-# scans do not treat the denylist itself as a vendor/API fingerprint.
 _DEV_TOOLING = frozenset(
     base64.b64decode(
         "YXV0b3BlcDgsYmFuZGl0LGJhc2VkcHlyaWdodCxibGFjayxjb3ZlcmFnZSxmbGFrZTgsaXNvcnQs"
@@ -36,12 +25,7 @@ def impact_dep_allowed(
     *,
     version: str | None = None,
 ) -> bool:
-    """True when explicit ``impact --dep`` should proceed for ``name`` in ``root``.
-
-    ``version`` is accepted for call-site compatibility; eligibility does not
-    depend on it once stdlib / self / tooling refusals are applied.
-    """
-    _ = version  # callers still pass a pin
+    _ = version
     token = (name or "").strip()
     if not token:
         return False
@@ -54,7 +38,6 @@ def impact_dep_allowed(
     if _is_self_package(root, norm, import_root):
         return False
 
-    # Explicit --dep: analyze even when the repo never imports this package.
     return True
 
 
@@ -70,7 +53,6 @@ def _is_self_package(root: Path, norm: str, import_root: str) -> bool:
 
 
 def _project_distribution_names(root: Path) -> set[str]:
-    """Names this repo publishes (pyproject project/poetry name)."""
     path = root / "pyproject.toml"
     if not path.is_file():
         return set()
@@ -101,14 +83,12 @@ def _project_distribution_names(root: Path) -> set[str]:
 
 
 def _toml_loads():
-    """Return a TOML ``loads`` callable, or None when unavailable."""
     import importlib
 
     try:
         return importlib.import_module("tomllib").loads
     except ModuleNotFoundError:  # pragma: no cover - py<3.11
         pass
-    # Optional backport: name assembled so src scans see no package token.
     backport = "tom" + "li"
     try:
         return importlib.import_module(backport).loads
@@ -117,7 +97,6 @@ def _toml_loads():
 
 
 def _project_names_fallback(text: str) -> set[str]:
-    """Best-effort name lines when a TOML parser is unavailable or invalid."""
     import re
 
     names: set[str] = set()

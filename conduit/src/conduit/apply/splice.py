@@ -205,14 +205,6 @@ def splice_edit_with_span(
 
 
 def add_imports(source: str, new_imports: tuple[str, ...]) -> str:
-    """Insert import lines after the existing import block; skip duplicates.
-
-    When a new ``from`` import binds a name, that bound name is removed from any
-    older ``from <same top-level package>... import`` statement (the whole
-    statement is dropped if it becomes empty). Matching uses the bound name
-    (``as`` alias when present), so a moved-module remapping does not leave a
-    stale import beside the new one.
-    """
     if not new_imports:
         return source
     incoming: list[str] = []
@@ -225,8 +217,6 @@ def add_imports(source: str, new_imports: tuple[str, ...]) -> str:
         incoming.append(cleaned)
     if not incoming:
         return source
-    # Drop superseded names first so a duplicate new line that replaced an older
-    # same-package binding is re-inserted below instead of vanishing entirely.
     source = _drop_superseded_from_imports(source, incoming)
     existing = {_normalize_import(line) for line in _import_lines(source)}
     to_add: list[str] = []
@@ -245,7 +235,6 @@ def add_imports(source: str, new_imports: tuple[str, ...]) -> str:
 
 
 def _new_from_bindings(new_imports: list[str]) -> dict[str, set[str]]:
-    """Map top-level package → bound names introduced by new ``from`` imports."""
     out: dict[str, set[str]] = {}
     for line in new_imports:
         try:
@@ -267,7 +256,6 @@ def _new_from_bindings(new_imports: list[str]) -> dict[str, set[str]]:
 
 
 def _drop_superseded_from_imports(source: str, new_imports: list[str]) -> str:
-    """Remove newly bound names from older same-package ``from`` imports."""
     bindings = _new_from_bindings(new_imports)
     if not bindings:
         return source
@@ -333,13 +321,6 @@ def _reindent_function_lines(function_source: str, indent: str) -> list[str]:
 def dedupe_added_imports(
     original: str, patched: str, span: tuple[int, int]
 ) -> tuple[str, tuple[int, int]]:
-    """Drop module-level imports the rewrite duplicated; keep the first copy.
-
-    Only removes a top-level import that is identical (normalized names/aliases)
-    to an earlier top-level import when the extra copy was not already present
-    in ``original``. Original duplicates, nested imports (functions / ``try`` /
-    ``if TYPE_CHECKING``), and unrelated import order are left alone.
-    """
     try:
         old_tree, new_tree = ast.parse(original), ast.parse(patched)
     except SyntaxError:

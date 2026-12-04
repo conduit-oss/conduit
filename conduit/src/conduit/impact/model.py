@@ -20,7 +20,6 @@ class ApiChange:
     service: str = ""
     #: Public names from the old wheel when ``symbol`` is the defining path.
     aliases: tuple[str, ...] = ()
-    #: Public attribute names of the new return type (``response_shape`` only).
     attributes: tuple[str, ...] = ()
 
 
@@ -60,8 +59,6 @@ class Impact:
     new: str = ""
     #: Newer-wheel public callables that share tokens with ``symbol`` (when removed).
     candidates: tuple[dict[str, Any], ...] = field(default_factory=tuple)
-    #: When a removed callable's top candidate returns a different shape
-    #: (container → object/model): ``old_kind``, ``new_kind``, ``attributes``.
     return_shape: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict:

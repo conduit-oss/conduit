@@ -41,7 +41,6 @@ class ImpactSite:
     new_docstring: str = ""
     evidence: dict[str, Any] = field(default_factory=dict)
     candidates: tuple[dict[str, Any], ...] = field(default_factory=tuple)
-    #: Container→typed return guidance for removed callables (see impact).
     return_shape: dict[str, Any] = field(default_factory=dict)
     via_wrapper: bool = False
 
@@ -77,9 +76,7 @@ class ContextPack:
     #: Keys a repo function in the rewrite reads from a dict, when any call there
     #: does. Empty for every other site, and omitted from the prompt then.
     dict_key_hints: list[str] = field(default_factory=list)
-    #: Per-site trimmed public names for the propose prompt (empty → omit section).
     sdk_inventory: list[str] = field(default_factory=list)
-    #: Full installed-SDK public surface for the import gate (not put in the prompt).
     sdk_allowlist: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
