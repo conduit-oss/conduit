@@ -77,7 +77,9 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     new_typed = any(kind in _TYPED_KINDS for kind in _class_kinds(new_index).values())
     # Class moved modules (same simple name + overlapping public members): do not
     # treat unchanged members as removed; retarget real member breaks to the new path.
-    relocated = _relocated_classes(before, after, old_index, new_index)
+    relocated = _relocated_classes(
+        before, after, old_index, new_index, aliases=new_aliases
+    )
     changes: list[ApiChange] = []
     for name in sorted(before):
         sym = before[name]
@@ -205,7 +207,12 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     # removals, unless the same relative leaf lives elsewhere (a move).
     gone_modules = _public_modules(old_index) - _public_modules(new_index)
     changes = _resolve_gone_module_symbols(
-        changes, gone_modules, new_public, old_index=old_index, new_index=new_index
+        changes,
+        gone_modules,
+        new_public,
+        old_index=old_index,
+        new_index=new_index,
+        aliases=new_aliases,
     )
     from conduit.impact.candidates import format_symbol_signature, symbol_param_names
 
@@ -1669,6 +1676,8 @@ def _relocated_classes(
     after: dict[str, Symbol],
     old_index: dict[str, _Mod],
     new_index: dict[str, _Mod],
+    *,
+    aliases: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, str]:
     """Old class qualname → new class qualname when the type moved modules.
 
@@ -1678,6 +1687,8 @@ def _relocated_classes(
 
     Plain exception classes (no public members) relocate on a unique same-leaf
     hit, or via ``_renamed_exception_dest`` when the leaf was renamed.
+    Destinations prefer a public re-export (``pkg.Name``) over a private
+    defining path (``pkg._mod.Name``) when ``aliases`` lists one.
     """
     old_classes = {qual for qual in _class_quals(old_index) if qual in before}
     new_classes = {qual for qual in _class_quals(new_index) if qual in after}
@@ -1687,6 +1698,10 @@ def _relocated_classes(
     for qual in sorted(new_classes):
         by_leaf.setdefault(qual.rsplit(".", 1)[-1], []).append(qual)
     relocated: dict[str, str] = {}
+
+    def _public_dest(dest: str) -> str:
+        return _public_alias_name(dest, aliases) if dest else dest
+
     for old_qual in sorted(old_classes):
         if old_qual in after:
             continue
@@ -1702,7 +1717,7 @@ def _relocated_classes(
                 new_bases=new_bases,
             )
             if dest:
-                relocated[old_qual] = dest
+                relocated[old_qual] = _public_dest(dest)
             continue
         old_fp = _class_member_fingerprint(old_qual, before)
         # Marker / exception types with no public members: a unique same-leaf
@@ -1713,7 +1728,7 @@ def _relocated_classes(
                 and _is_exception_type(old_qual, old_bases)
                 and _is_exception_type(candidates[0], new_bases)
             ):
-                relocated[old_qual] = candidates[0]
+                relocated[old_qual] = _public_dest(candidates[0])
             else:
                 dest = _renamed_exception_dest(
                     old_qual,
@@ -1724,7 +1739,7 @@ def _relocated_classes(
                     new_bases=new_bases,
                 )
                 if dest:
-                    relocated[old_qual] = dest
+                    relocated[old_qual] = _public_dest(dest)
             continue
         best = ""
         best_score = -1
@@ -1748,7 +1763,7 @@ def _relocated_classes(
             elif score == best_score:
                 ambiguous = True
         if best and not ambiguous:
-            relocated[old_qual] = best
+            relocated[old_qual] = _public_dest(best)
     return relocated
 
 
@@ -2581,12 +2596,14 @@ def _resolve_gone_module_symbols(
     *,
     old_index: dict[str, _Mod] | None = None,
     new_index: dict[str, _Mod] | None = None,
+    aliases: dict[str, tuple[str, ...]] | None = None,
 ) -> list[ApiChange]:
     """Turn gone-submodule removals into moves when a relative leaf still exists.
 
     Otherwise keep the removal and, when no same-leaf name remains anywhere on
     the new surface, try a renamed-exception match; if that also fails, tell
-    apply the symbol has no replacement.
+    apply the symbol has no replacement. Prefer a public re-export over a
+    private defining path when ``aliases`` lists one.
     """
     if not gone_modules:
         return changes
@@ -2604,6 +2621,7 @@ def _resolve_gone_module_symbols(
             continue
         dest = _unique_relative_leaf_dest(symbol, new_public, by_relative=by_relative)
         if dest:
+            dest = _public_alias_name(dest, aliases)
             out.append(
                 ApiChange(
                     kind=change.kind,
@@ -2633,6 +2651,7 @@ def _resolve_gone_module_symbols(
                 new_bases=new_bases,
             )
             if renamed:
+                renamed = _public_alias_name(renamed, aliases)
                 out.append(
                     ApiChange(
                         kind=change.kind,
