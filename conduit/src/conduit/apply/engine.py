@@ -1472,6 +1472,7 @@ def _apply_one(
             _reject_unknown_sdk_imports(pack, patched)
             _reject_leftover_removed_symbol(site, patched, span)
             _reject_missing_await(pack, patched, span)
+            _reject_dropped_exception_candidate(pack, patched)
             _reject_incomplete_return_shape(pack, patched, span)
             drops: dict[str, Any] = {}
             flows = _verify_site_cleared(config, site, patched, span, drops)
@@ -3193,6 +3194,91 @@ def _reject_leftover_removed_symbol(
                 "replace the assignment or alias target (instance-path candidates "
                 "need a module-level instance to patch through), or the site needs a human"
             )
+
+
+def _exception_path_like(name: str) -> bool:
+    """True when a dotted name looks like an exception type path."""
+    parts = [part for part in (name or "").split(".") if part]
+    if not parts:
+        return False
+    leaf = parts[-1]
+    if not leaf[:1].isupper():
+        return False
+    if leaf.endswith("Error") or leaf.endswith("Exception"):
+        return True
+    return any(part in {"error", "errors", "exceptions", "_exceptions"} for part in parts[:-1])
+
+
+def _removed_exception_candidate(pack: ContextPack) -> str:
+    """Replacement listed by impact for a removed exception, if any."""
+    site = pack.site
+    if site.kind not in {"removed", "renamed", "moved"}:
+        return ""
+    symbol = (site.symbol or "").strip()
+    if symbol and not _exception_path_like(symbol):
+        return ""
+    named = (site.new_signature or "").strip()
+    if named and _exception_path_like(named):
+        return named
+    for item in pack.candidates:
+        cand = str(item.get("symbol") or "").strip()
+        if cand and _exception_path_like(cand):
+            return cand
+    return ""
+
+
+def _reject_dropped_exception_candidate(pack: ContextPack, patched: str) -> None:
+    """Reject bare Exception / dropped names when impact listed an exception replacement.
+
+    When there is no candidate, existing behaviour is unchanged.
+    """
+    candidate = _removed_exception_candidate(pack)
+    if not candidate:
+        return
+    old_leaf = (pack.site.symbol or pack.site.expr or "").rsplit(".", 1)[-1]
+    new_leaf = candidate.rsplit(".", 1)[-1]
+    if not old_leaf or not new_leaf:
+        return
+    try:
+        tree = ast.parse(patched)
+    except SyntaxError:
+        return
+    names = {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Load, ast.Store))
+    }
+    if new_leaf in names:
+        return
+    except_leaves: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ExceptHandler) or node.type is None:
+            continue
+        except_leaves |= _except_type_leaves(node.type)
+    bare = bool(except_leaves & {"Exception", "BaseException"})
+    if bare and old_leaf not in except_leaves:
+        raise PatchError(
+            f"rewrite replaced removed exception {old_leaf} with bare Exception; "
+            f"use {candidate} instead"
+        )
+    if old_leaf not in names and new_leaf not in names:
+        raise PatchError(
+            f"rewrite dropped removed exception {old_leaf} without using "
+            f"replacement {candidate}"
+        )
+
+
+def _except_type_leaves(node: ast.AST) -> set[str]:
+    """Simple names referenced by an ``except`` type expression."""
+    found: set[str] = set()
+    if isinstance(node, ast.Name):
+        found.add(node.id)
+    elif isinstance(node, ast.Attribute):
+        found.add(node.attr)
+    elif isinstance(node, ast.Tuple):
+        for elt in node.elts:
+            found |= _except_type_leaves(elt)
+    return found
 
 
 def _reject_missing_await(
