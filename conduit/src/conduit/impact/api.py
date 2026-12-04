@@ -204,7 +204,9 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     # A whole submodule gone from the new wheel: public names under it are
     # removals, unless the same relative leaf lives elsewhere (a move).
     gone_modules = _public_modules(old_index) - _public_modules(new_index)
-    changes = _resolve_gone_module_symbols(changes, gone_modules, new_public)
+    changes = _resolve_gone_module_symbols(
+        changes, gone_modules, new_public, old_index=old_index, new_index=new_index
+    )
     from conduit.impact.candidates import format_symbol_signature, symbol_param_names
 
     publish = _instance_publish_paths(new_root, after, aliases=new_aliases)
@@ -1673,9 +1675,14 @@ def _relocated_classes(
     A removed class relocates when a same-named class in the new wheel still
     carries overlapping public members (names + parameters). Signature changes
     or missing members are handled later under the new path.
+
+    Plain exception classes (no public members) relocate on a unique same-leaf
+    hit, or via ``_renamed_exception_dest`` when the leaf was renamed.
     """
     old_classes = {qual for qual in _class_quals(old_index) if qual in before}
     new_classes = {qual for qual in _class_quals(new_index) if qual in after}
+    old_bases = _class_base_map(old_index)
+    new_bases = _class_base_map(new_index)
     by_leaf: dict[str, list[str]] = {}
     for qual in sorted(new_classes):
         by_leaf.setdefault(qual.rsplit(".", 1)[-1], []).append(qual)
@@ -1686,11 +1693,38 @@ def _relocated_classes(
         leaf = old_qual.rsplit(".", 1)[-1]
         candidates = by_leaf.get(leaf, [])
         if not candidates:
+            dest = _renamed_exception_dest(
+                old_qual,
+                old_index=old_index,
+                new_index=new_index,
+                new_public=set(after),
+                old_bases=old_bases,
+                new_bases=new_bases,
+            )
+            if dest:
+                relocated[old_qual] = dest
             continue
         old_fp = _class_member_fingerprint(old_qual, before)
-        # Marker / exception types with no public members stay ordinary removals:
-        # same-name alone is not enough (callers still name the old path).
+        # Marker / exception types with no public members: a unique same-leaf
+        # exception in the new wheel is a move; otherwise try a renamed match.
         if not old_fp:
+            if (
+                len(candidates) == 1
+                and _is_exception_type(old_qual, old_bases)
+                and _is_exception_type(candidates[0], new_bases)
+            ):
+                relocated[old_qual] = candidates[0]
+            else:
+                dest = _renamed_exception_dest(
+                    old_qual,
+                    old_index=old_index,
+                    new_index=new_index,
+                    new_public=set(after),
+                    old_bases=old_bases,
+                    new_bases=new_bases,
+                )
+                if dest:
+                    relocated[old_qual] = dest
             continue
         best = ""
         best_score = -1
@@ -1750,15 +1784,18 @@ def _relocated_removal(
     new_cls = relocated[owner]
     if name == owner:
         # Optional moved note for the class itself; members carry real breaks.
+        # Plain exception/marker types keep kind ``removed`` (with ``new`` set)
+        # so import/except sites still match; classes with members stay ``moved``.
+        empty = not _class_member_fingerprint(owner, before)
         return [
             _alias(
                 ApiChange(
-                    kind="moved",
+                    kind="removed" if empty else "moved",
                     symbol=name,
                     old=name,
                     new=new_cls,
                     detail=f"{_short(name)} moved to {_short(new_cls)}",
-                    confidence="low",
+                    confidence="low" if not empty else "high",
                     source="wheel",
                 ),
                 aliases,
@@ -2541,15 +2578,21 @@ def _resolve_gone_module_symbols(
     changes: list[ApiChange],
     gone_modules: set[str],
     new_public: set[str],
+    *,
+    old_index: dict[str, _Mod] | None = None,
+    new_index: dict[str, _Mod] | None = None,
 ) -> list[ApiChange]:
     """Turn gone-submodule removals into moves when a relative leaf still exists.
 
     Otherwise keep the removal and, when no same-leaf name remains anywhere on
-    the new surface, tell apply the symbol has no replacement.
+    the new surface, try a renamed-exception match; if that also fails, tell
+    apply the symbol has no replacement.
     """
     if not gone_modules:
         return changes
     by_relative, by_leaf = _public_suffix_index(new_public)
+    old_bases = _class_base_map(old_index) if old_index else {}
+    new_bases = _class_base_map(new_index) if new_index else {}
     out: list[ApiChange] = []
     for change in changes:
         if change.kind != "removed" or (change.new or "").strip():
@@ -2580,6 +2623,30 @@ def _resolve_gone_module_symbols(
         if leaf_hits:
             out.append(change)
             continue
+        if old_index is not None and new_index is not None:
+            renamed = _renamed_exception_dest(
+                symbol,
+                old_index=old_index,
+                new_index=new_index,
+                new_public=new_public,
+                old_bases=old_bases,
+                new_bases=new_bases,
+            )
+            if renamed:
+                out.append(
+                    ApiChange(
+                        kind=change.kind,
+                        symbol=change.symbol,
+                        old=change.old or symbol,
+                        new=renamed,
+                        detail=f"{_short(symbol)} moved to {renamed}",
+                        confidence=change.confidence,
+                        source=change.source,
+                        service=change.service,
+                        aliases=change.aliases,
+                    )
+                )
+                continue
         detail = change.detail or f"{_short(symbol)} removed"
         if "no replacement" not in detail.lower():
             detail = (
@@ -2600,6 +2667,201 @@ def _resolve_gone_module_symbols(
             )
         )
     return out
+
+
+_CAMEL_LEAF = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|$)|[a-z]+\d*|\d+")
+_EXCEPTION_SUFFIX = frozenset({"error", "exception"})
+_BUILTIN_EXCEPTIONS = frozenset(
+    {
+        "BaseException",
+        "Exception",
+        "ArithmeticError",
+        "AssertionError",
+        "AttributeError",
+        "BufferError",
+        "EOFError",
+        "ImportError",
+        "LookupError",
+        "MemoryError",
+        "NameError",
+        "OSError",
+        "ReferenceError",
+        "RuntimeError",
+        "StopAsyncIteration",
+        "StopIteration",
+        "SyntaxError",
+        "SystemError",
+        "SystemExit",
+        "TypeError",
+        "ValueError",
+        "Warning",
+        "FloatingPointError",
+        "OverflowError",
+        "ZeroDivisionError",
+        "ModuleNotFoundError",
+        "IndexError",
+        "KeyError",
+        "UnboundLocalError",
+        "BlockingIOError",
+        "ChildProcessError",
+        "ConnectionError",
+        "BrokenPipeError",
+        "ConnectionAbortedError",
+        "ConnectionRefusedError",
+        "ConnectionResetError",
+        "FileExistsError",
+        "FileNotFoundError",
+        "InterruptedError",
+        "IsADirectoryError",
+        "NotADirectoryError",
+        "PermissionError",
+        "ProcessLookupError",
+        "TimeoutError",
+        "NotImplementedError",
+        "RecursionError",
+        "IndentationError",
+        "TabError",
+        "UnicodeError",
+        "UnicodeDecodeError",
+        "UnicodeEncodeError",
+        "UnicodeTranslateError",
+        "EnvironmentError",
+        "IOError",
+        "WindowsError",
+        "GeneratorExit",
+        "KeyboardInterrupt",
+    }
+)
+
+
+def _exception_leaf_tokens(leaf: str) -> frozenset[str]:
+    """CamelCase tokens of a class leaf, ignoring Error/Exception and leading API."""
+    pieces = _CAMEL_LEAF.findall(leaf) or ([leaf] if leaf else [])
+    tokens = [piece.lower() for piece in pieces if piece]
+    while tokens and tokens[-1] in _EXCEPTION_SUFFIX:
+        tokens.pop()
+    if tokens and tokens[0] == "api":
+        tokens = tokens[1:]
+    return frozenset(token for token in tokens if len(token) >= 2)
+
+
+def _is_exception_type(qual: str, bases: dict[str, tuple[str, ...]]) -> bool:
+    """True when ``qual`` subclasses a builtin exception in this wheel's hierarchy."""
+    if not qual:
+        return False
+    queue = [qual]
+    seen: set[str] = set()
+    while queue:
+        cur = queue.pop(0)
+        if not cur or cur in seen:
+            continue
+        seen.add(cur)
+        leaf = cur.rsplit(".", 1)[-1]
+        if leaf in _BUILTIN_EXCEPTIONS or cur in _BUILTIN_EXCEPTIONS:
+            return True
+        queue.extend(bases.get(cur, ()))
+    return False
+
+
+def _exception_base_leaves(qual: str, bases: dict[str, tuple[str, ...]]) -> frozenset[str]:
+    """Simple names of every base reachable from ``qual`` (including builtins)."""
+    found: set[str] = set()
+    queue = list(bases.get(qual, ()))
+    seen = {qual}
+    while queue:
+        cur = queue.pop(0)
+        if not cur or cur in seen:
+            continue
+        seen.add(cur)
+        found.add(cur.rsplit(".", 1)[-1])
+        queue.extend(bases.get(cur, ()))
+    return frozenset(found)
+
+
+def _sibling_module_scores(
+    old_qual: str,
+    old_index: dict[str, _Mod],
+    new_classes: set[str],
+) -> dict[str, int]:
+    """How many same-leaf siblings from the old module landed in each new module."""
+    parts = old_qual.rsplit(".", 1)
+    if len(parts) < 2:
+        return {}
+    old_mod, old_leaf = parts[0], parts[1]
+    mod = old_index.get(old_mod)
+    if mod is None:
+        return {}
+    sibling_leaves = {qual.rsplit(".", 1)[-1] for qual in mod.classes} - {old_leaf}
+    if not sibling_leaves:
+        return {}
+    scores: dict[str, int] = {}
+    for qual in new_classes:
+        leaf = qual.rsplit(".", 1)[-1]
+        if leaf not in sibling_leaves:
+            continue
+        dest_mod = qual.rsplit(".", 1)[0]
+        scores[dest_mod] = scores.get(dest_mod, 0) + 1
+    return scores
+
+
+def _renamed_exception_dest(
+    old_qual: str,
+    *,
+    old_index: dict[str, _Mod],
+    new_index: dict[str, _Mod],
+    new_public: set[str] | None = None,
+    old_bases: dict[str, tuple[str, ...]] | None = None,
+    new_bases: dict[str, tuple[str, ...]] | None = None,
+) -> str:
+    """Unique new exception whose leaf tokens contain the old leaf's tokens.
+
+    Used when a removed class has no same-leaf hit. Prefers the same base-class
+    chain and the module that received sibling classes. Empty when ambiguous
+    or unrelated.
+    """
+    if not old_qual or "." not in old_qual:
+        return ""
+    old_classes = {qual for mod in old_index.values() for qual in mod.classes}
+    if old_qual not in old_classes:
+        return ""
+    if old_bases is None:
+        old_bases = _class_base_map(old_index)
+    if new_bases is None:
+        new_bases = _class_base_map(new_index)
+    if not _is_exception_type(old_qual, old_bases):
+        return ""
+    old_leaf = old_qual.rsplit(".", 1)[-1]
+    want = _exception_leaf_tokens(old_leaf)
+    if not want:
+        return ""
+    new_classes = {qual for mod in new_index.values() for qual in mod.classes}
+    if new_public is not None:
+        new_classes = {qual for qual in new_classes if qual in new_public}
+    hits: list[str] = []
+    for qual in sorted(new_classes):
+        leaf = qual.rsplit(".", 1)[-1]
+        if leaf == old_leaf:
+            continue
+        if not _is_exception_type(qual, new_bases):
+            continue
+        have = _exception_leaf_tokens(leaf)
+        if want <= have:
+            hits.append(qual)
+    if not hits:
+        return ""
+    if len(hits) == 1:
+        return hits[0]
+    old_base_leaves = _exception_base_leaves(old_qual, old_bases)
+    sibling_scores = _sibling_module_scores(old_qual, old_index, new_classes)
+
+    def rank(qual: str) -> tuple[int, int]:
+        overlap = len(old_base_leaves & _exception_base_leaves(qual, new_bases))
+        return (overlap, sibling_scores.get(qual.rsplit(".", 1)[0], 0))
+
+    ranked = sorted(hits, key=lambda qual: (-rank(qual)[0], -rank(qual)[1], qual))
+    if rank(ranked[0]) == rank(ranked[1]):
+        return ""
+    return ranked[0]
 
 
 def _exported_names(tree: ast.AST) -> tuple[str, ...]:
