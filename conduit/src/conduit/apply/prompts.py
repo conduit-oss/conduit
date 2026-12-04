@@ -45,6 +45,9 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "- Keep the caller's argument values. Never add optional parameters with made-up\n"
         "  defaults; only pass what the caller already passed (renaming kwargs when the\n"
         "  release-diff says so).\n"
+        "- Do not invent enum-style class attributes (Type.NAME / Type.name) on a type the\n"
+        "  caller did not use. Prefer omitting a new optional parameter over guessing a\n"
+        "  member that is not a public class attribute of the target SDK.\n"
         )
     shape = pack.release_diff.get("return_shape") if isinstance(pack.release_diff, dict) else None
     if isinstance(shape, dict) and shape.get("attributes"):

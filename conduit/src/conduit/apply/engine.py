@@ -1472,6 +1472,7 @@ def _apply_one(
             _reject_unknown_sdk_imports(pack, patched)
             _reject_leftover_removed_symbol(site, patched, span)
             _reject_missing_await(pack, patched, span)
+            _reject_incomplete_return_shape(pack, patched, span)
             drops: dict[str, Any] = {}
             flows = _verify_site_cleared(config, site, patched, span, drops)
             tests_ok, test_err, record = _run_tests(config, site, patched)
@@ -2937,10 +2938,46 @@ def _with_return_shape_hint(message: str, pack: ContextPack) -> str:
     return head.rstrip() + "\n" + tip + sep + tail
 
 
-def _drop_fresh_literal_kwargs(pack: ContextPack, patched: str, span: tuple[int, int]) -> str:
-    """Remove invented optional kwargs: fresh literals the old call never passed.
+def _reject_incomplete_return_shape(
+    pack: ContextPack, patched: str, span: tuple[int, int]
+) -> None:
+    """Require nested return_shape paths when the note publishes them."""
+    shape = pack.release_diff.get("return_shape") if isinstance(pack.release_diff, dict) else None
+    if not isinstance(shape, dict) or not shape:
+        shape = dict(pack.site.return_shape or {})
+    fields = [str(item) for item in (shape.get("attributes") or []) if item]
+    nested = [item for item in fields if "[" in item]
+    if not nested:
+        return
+    lines = patched.splitlines()
+    block = "\n".join(lines[span[0] - 1 : span[1]])
+    missing = [path for path in nested if not _return_path_covered(block, path)]
+    if not missing:
+        return
+    joined = ", ".join(missing)
+    raise PatchError(
+        f"rewrite must use nested return attribute path(s) {joined} "
+        "(do not keep container indexing or invent element fields); "
+        f"New return value attributes: {', '.join(fields)}"
+    )
 
-    Only when return-shape guidance is in play (removed→candidate or
+
+def _return_path_covered(block: str, path: str) -> bool:
+    if path in block:
+        return True
+    if "[0]." in path:
+        leaf = path.split("[0].", 1)[1]
+        if leaf and leaf in block:
+            return True
+    return False
+
+
+def _drop_fresh_literal_kwargs(pack: ContextPack, patched: str, span: tuple[int, int]) -> str:
+    """Remove invented optional kwargs the old call never passed.
+
+    Drops fresh ``ast.Constant`` values and invented ``Name.attr`` enum-style
+    class attributes that are not public class attributes of ``Name`` on the
+    target SDK. Only when return-shape guidance is in play (removed→candidate or
     ``response_shape``): other rewrite classes use deliberate bad kwargs in
     retry tests and must keep them for feedback.
     """
@@ -2955,6 +2992,7 @@ def _drop_fresh_literal_kwargs(pack: ContextPack, patched: str, span: tuple[int,
         if name
     }
     old_constants = _call_constants_at_line(pack.full_source, pack.site.line)
+    dependency = pack.site.dependency or ""
     try:
         tree = ast.parse(patched)
     except SyntaxError:
@@ -2969,12 +3007,16 @@ def _drop_fresh_literal_kwargs(pack: ContextPack, patched: str, span: tuple[int,
         keep: list[ast.keyword] = []
         dropped = False
         for keyword in node.keywords:
+            if not isinstance(keyword.arg, str) or keyword.arg in old_kwargs:
+                keep.append(keyword)
+                continue
             if (
-                isinstance(keyword.arg, str)
-                and keyword.arg not in old_kwargs
-                and isinstance(keyword.value, ast.Constant)
+                isinstance(keyword.value, ast.Constant)
                 and keyword.value.value not in old_constants
             ):
+                dropped = True
+                continue
+            if _is_invented_type_attr(keyword.value, dependency):
                 dropped = True
                 continue
             keep.append(keyword)
@@ -3007,6 +3049,58 @@ def _drop_fresh_literal_kwargs(pack: ContextPack, patched: str, span: tuple[int,
         line = lines[start - 1]
         lines[start - 1] = line[:col] + text + line[end_col:]
     return "".join(lines)
+
+
+def _is_invented_type_attr(value: ast.AST, dependency: str) -> bool:
+    """True when ``value`` is ``Name.attr`` and ``attr`` is not a class attribute of ``Name``."""
+    import ast
+
+    if not (
+        isinstance(value, ast.Attribute)
+        and isinstance(value.value, ast.Name)
+        and isinstance(value.attr, str)
+    ):
+        return False
+    return not _sdk_class_has_attr(dependency, value.value.id, value.attr)
+
+
+def _sdk_class_has_attr(dependency: str, class_name: str, attr: str) -> bool:
+    """True when ``class_name.attr`` is a public class-body attribute on the target SDK.
+
+    Constructor parameters and ``self.`` instance fields do not count — only
+    assignments / annotated names on the class body itself.
+    """
+    if not dependency or not class_name or not attr or attr.startswith("_"):
+        return False
+    import importlib
+
+    from conduit.apply.inventory import _package_sources, package_root
+
+    top = package_root(dependency)
+    importlib.invalidate_caches()
+    sources = _package_sources(top, search_path=None)
+    if not sources:
+        return False
+    for text in sources.values():
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef) or node.name != class_name:
+                continue
+            for child in node.body:
+                if isinstance(child, ast.Assign):
+                    for target in child.targets:
+                        if isinstance(target, ast.Name) and target.id == attr:
+                            return True
+                elif (
+                    isinstance(child, ast.AnnAssign)
+                    and isinstance(child.target, ast.Name)
+                    and child.target.id == attr
+                ):
+                    return True
+    return False
 
 
 def _call_constants_at_line(source: str, line: int) -> set[object]:
