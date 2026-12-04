@@ -80,6 +80,7 @@ from conduit.apply.dropped import (
 )
 from conduit.apply.producers import repo_producers
 from conduit.apply.typecheck import FLOWS, parameter_brief, structured_requirements
+from conduit.apply.scratch import _SCRATCH_IGNORE, scratch_temp_parent
 from conduit.apply.verify import remaining_breaks
 
 # Optional hook: given root + site + patched file text, return True if the site
@@ -268,7 +269,9 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
     feedback, before the tests run. Tests see the whole migration at once, so
     an import every module needs no longer fails each site on its own."""
     started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="conduit-apply-batch-") as tmp:
+    with tempfile.TemporaryDirectory(
+        prefix="conduit-apply-batch-", dir=str(scratch_temp_parent(config.root))
+    ) as tmp:
         scratch = Path(tmp) / "tree"
         shutil.copytree(config.root, scratch, ignore=shutil.ignore_patterns(*_SCRATCH_IGNORE))
         originals: dict[str, str] = {}
@@ -519,9 +522,6 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 _write_file(config.root, path, after)
         if len(ranks) == len(report.results):
             report.results[:] = [item for _rank, item in sorted(zip(ranks, report.results), key=lambda pair: pair[0])]
-
-
-_SCRATCH_IGNORE = (".git", ".venv", "venv", "__pycache__", ".pytest_cache", "node_modules")
 
 
 def _read(path: Path) -> str:
@@ -3376,20 +3376,11 @@ def _run_tests(
 ) -> tuple[bool, str, LineRecord | None]:
     if not config.test_cmd:
         return True, "", None
-    with tempfile.TemporaryDirectory(prefix="conduit-apply-") as tmp:
+    with tempfile.TemporaryDirectory(
+        prefix="conduit-apply-", dir=str(scratch_temp_parent(config.root))
+    ) as tmp:
         scratch = Path(tmp) / "tree"
-        shutil.copytree(
-            config.root,
-            scratch,
-            ignore=shutil.ignore_patterns(
-                ".git",
-                ".venv",
-                "venv",
-                "__pycache__",
-                ".pytest_cache",
-                "node_modules",
-            ),
-        )
+        shutil.copytree(config.root, scratch, ignore=shutil.ignore_patterns(*_SCRATCH_IGNORE))
         target = scratch / site.path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(patched, encoding="utf-8")
