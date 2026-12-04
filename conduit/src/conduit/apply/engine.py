@@ -21,7 +21,9 @@ from conduit.apply.config import TokenFactorySettings
 from conduit.apply.covered import LineRecord, block_reach, describe, recording, tests_ran
 from conduit.apply.context import (
     ContextError,
+    assignment_storage_targets,
     build_context_pack,
+    candidate_owner_for_method,
     class_body_field_span,
     enclosing_function,
     is_import_span,
@@ -29,6 +31,7 @@ from conduit.apply.context import (
     name_uses,
     removed_names,
     span_consumes_call_result,
+    stored_expr_exposes_method,
 )
 from conduit.apply.feedback import trim_test_feedback
 from conduit.apply.inventory import (
@@ -1480,6 +1483,7 @@ def _apply_one(
             _reject_missing_await(pack, patched, span)
             _reject_dropped_exception_candidate(pack, patched)
             _reject_incomplete_return_shape(pack, patched, span)
+            _reject_missing_stored_methods(pack, patched, span)
             drops: dict[str, Any] = {}
             flows = _verify_site_cleared(config, site, patched, span, drops)
             tests_ok, test_err, record = _run_tests(config, site, patched)
@@ -2982,6 +2986,110 @@ def _reject_incomplete_return_shape(
         "(do not keep container indexing or invent element fields); "
         f"New return value attributes: {', '.join(fields)}"
     )
+
+
+def _reject_missing_stored_methods(
+    pack: ContextPack, patched: str, span: tuple[int, int]
+) -> None:
+    """Reject storing a replacement that lacks methods dependents still call.
+
+    When the flagged site assigns a removed resource into a name / attribute /
+    dict key and the repo calls ``.method`` on that stored value elsewhere,
+    the rewrite must store an owner that exposes those methods (for example
+    ``client.chat.completions`` has ``create``; bare ``client`` does not).
+    """
+    methods = pack.release_diff.get("dependent_methods") if isinstance(pack.release_diff, dict) else None
+    if not isinstance(methods, list) or not methods:
+        return
+    targets = pack.release_diff.get("stored_targets") if isinstance(pack.release_diff, dict) else None
+    wanted: set[tuple[str, str]] = set()
+    if isinstance(targets, list):
+        for item in targets:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "")
+            key = str(item.get("key") or "")
+            if kind and key:
+                wanted.add((kind, key))
+    if not wanted:
+        wanted = {
+            (str(item.get("kind") or ""), str(item.get("key") or ""))
+            for item in assignment_storage_targets(pack.full_source, pack.site.line)
+            if item.get("kind") and item.get("key")
+        }
+    if not wanted:
+        return
+    owners = pack.release_diff.get("dependent_method_owners") if isinstance(pack.release_diff, dict) else None
+    owner_by_method: dict[str, str] = {}
+    if isinstance(owners, list):
+        for row in owners:
+            if not isinstance(row, dict):
+                continue
+            method = str(row.get("method") or "")
+            owner = str(row.get("owner") or "")
+            if method and owner and method not in owner_by_method:
+                owner_by_method[method] = owner
+    try:
+        tree = ast.parse(patched)
+    except SyntaxError:
+        return
+    stored: list[str] = []
+
+    def match_target(target: ast.AST) -> bool:
+        if isinstance(target, ast.Name):
+            return ("name", target.id) in wanted
+        if isinstance(target, ast.Attribute):
+            return ("attr", target.attr) in wanted
+        if isinstance(target, ast.Subscript):
+            sl = target.slice
+            if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
+                return ("subscript", sl.value) in wanted
+            if isinstance(sl, ast.Name):
+                return ("subscript", sl.id) in wanted
+        return False
+
+    def record(target: ast.AST, value: ast.AST | None) -> None:
+        if value is None or not match_target(target):
+            return
+        try:
+            rhs = ast.unparse(value)
+        except Exception:  # noqa: BLE001 — unparse edge cases skip this node
+            return
+        stored.append(rhs)
+
+    for node in ast.walk(tree):
+        line = getattr(node, "lineno", 0) or 0
+        if not (span[0] <= line <= span[1]):
+            continue
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                record(target, node.value)
+        elif isinstance(node, ast.AnnAssign):
+            record(node.target, node.value)
+    if not stored:
+        return
+    candidates = list(pack.candidates)
+    for rhs in stored:
+        missing = [
+            method
+            for method in methods
+            if not stored_expr_exposes_method(rhs, str(method), candidates)
+        ]
+        if not missing:
+            continue
+        method = str(missing[0])
+        good = owner_by_method.get(method) or ""
+        if not good:
+            for item in candidates:
+                good = candidate_owner_for_method(str(item.get("symbol") or ""), method)
+                if good:
+                    break
+        shown = rhs.strip() or "the stored value"
+        if good:
+            raise PatchError(f"`{good}` has `{method}`; `{shown}` does not")
+        raise PatchError(
+            f"stored value `{shown}` does not expose dependent method `{method}`"
+        )
 
 
 def _return_path_covered(block: str, path: str) -> bool:
