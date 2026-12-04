@@ -3252,6 +3252,8 @@ def _reject_dropped_exception_candidate(pack: ContextPack, patched: str) -> None
     """Reject bare Exception / dropped names when impact listed an exception replacement.
 
     When there is no candidate, existing behaviour is unchanged.
+    A use of the replacement counts when the new leaf appears as a ``Name`` or as
+    the last attribute of an ``ast.Attribute`` chain anywhere in the patched file.
     """
     candidate = _removed_exception_candidate(pack)
     if not candidate:
@@ -3264,11 +3266,7 @@ def _reject_dropped_exception_candidate(pack: ContextPack, patched: str) -> None
         tree = ast.parse(patched)
     except SyntaxError:
         return
-    names = {
-        node.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Load, ast.Store))
-    }
+    names = _name_and_attr_leaves(tree)
     if new_leaf in names:
         return
     except_leaves: set[str] = set()
@@ -3287,6 +3285,19 @@ def _reject_dropped_exception_candidate(pack: ContextPack, patched: str) -> None
             f"rewrite dropped removed exception {old_leaf} without using "
             f"replacement {candidate}"
         )
+
+
+def _name_and_attr_leaves(tree: ast.AST) -> set[str]:
+    """Simple names and trailing attribute segments under Load/Store contexts."""
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Load, ast.Store)):
+            found.add(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(
+            getattr(node, "ctx", None), (ast.Load, ast.Store)
+        ):
+            found.add(node.attr)
+    return found
 
 
 def _except_type_leaves(node: ast.AST) -> set[str]:

@@ -170,18 +170,29 @@ def import_feedback(
     """Retry / needs-human text listing bad names and nearest inventory matches."""
     top = package_root(dependency) or dependency or "the target SDK"
     pool = [item for item in inventory if item]
+    allow_set = {item for item in allowlist if item} if allowlist else set()
     if allowlist:
         # Prefer prompt inventory, then fill from the full allowlist for suggestions.
         extra = [item for item in allowlist if item and item not in pool]
         pool = pool + extra
+    pool_set = set(pool)
     lines = [
         f"{IMPORTS_FAILURE} {top}: "
         "import only names from target_sdk_inventory (or real public names of that SDK)."
     ]
     for name in unknown:
+        leaf = name.rsplit(".", 1)[-1]
+        public = f"{top}.{leaf}" if top and leaf and "." in name else ""
+        # Private submodule import when the same leaf is a public re-export.
+        if (
+            public
+            and _path_has_private_segment(name)
+            and (public in pool_set or public in allow_set)
+        ):
+            lines.append(f"- {name} (use {public})")
+            continue
         near = difflib.get_close_matches(name, pool, n=_MAX_SUGGESTIONS, cutoff=0.4)
         if not near:
-            leaf = name.rsplit(".", 1)[-1]
             near = difflib.get_close_matches(leaf, pool, n=_MAX_SUGGESTIONS, cutoff=0.4)
             if not near:
                 leaves = [item.rsplit(".", 1)[-1] for item in pool]
@@ -204,6 +215,14 @@ def import_feedback(
         f"({IMPORTS_STAGE} stage)."
     )
     return "\n".join(lines)
+
+
+def _path_has_private_segment(name: str) -> bool:
+    for part in (name or "").split("."):
+        base = part.split("(", 1)[0]
+        if base.startswith("_") and not (base.startswith("__") and base.endswith("__")):
+            return True
+    return False
 
 
 def is_imports_failure(text: str) -> bool:
