@@ -180,6 +180,7 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
                         detail=_response_shape_detail(name, old_kind, new_kind, fields),
                         confidence="medium",
                         source="wheel",
+                        attributes=fields,
                     ),
                     aliases,
                 )
@@ -1639,6 +1640,7 @@ def _alias(change: ApiChange, aliases: dict[str, tuple[str, ...]]) -> ApiChange:
         source=change.source,
         service=change.service,
         aliases=found,
+        attributes=change.attributes,
     )
 
 
