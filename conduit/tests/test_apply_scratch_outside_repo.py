@@ -8,6 +8,7 @@ temp dir sits under the repo (``TMPDIR`` / ``gettempdir``), which used to make
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 import textwrap
 import zipfile
@@ -242,9 +243,9 @@ def test_apply_with_tmpdir_inside_repo_writes_diff_and_cleans(
     fixtures = _widget_fixtures(tmp_path)
     _force_tmpdir_inside_repo(root, monkeypatch)
 
-    # Keep recheck cheap: still runs real TemporaryDirectory + copytree in verify.
+    # Keep recheck cheap: file-scoped staging on the consumer tree (no copytree).
     def fake_listed(scratch, site, *, span, fixtures, allow_network, original=""):
-        assert not scratch.resolve().is_relative_to(root.resolve()), scratch
+        assert scratch.resolve() == root.resolve(), scratch
         assert not _nested_under(root)
         text = (scratch / site.path).read_text(encoding="utf-8")
         return [] if "Client().canvas.render" in text else [("still Widget.render", "")]
@@ -283,16 +284,25 @@ def test_apply_with_tmpdir_inside_repo_writes_diff_and_cleans(
 def test_recheck_cleanup_when_breaks_listed_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Scratch must be removed even when the recheck body raises."""
+    """Overlay temp dirs must be removed even when the recheck body raises."""
     import conduit.apply.verify as verify_mod
 
     root = _consumer_repo(tmp_path)
     _force_tmpdir_inside_repo(root, monkeypatch)
     site = sites_from_payload(_widget_payload())[0]
+    before = (root / site.path).read_text(encoding="utf-8")
     held: list[Path] = []
+    real_td = tempfile.TemporaryDirectory
+
+    class TrackingTD(real_td):
+        def __enter__(self):
+            path = Path(super().__enter__())
+            held.append(path.resolve())
+            return str(path)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", TrackingTD)
 
     def boom(scratch, site, *, span, fixtures, allow_network, original=""):
-        held.append(Path(scratch).resolve().parent)  # the TemporaryDirectory root
         raise RuntimeError("recheck exploded")
 
     monkeypatch.setattr(verify_mod, "_breaks_listed", boom)
@@ -305,6 +315,7 @@ def test_recheck_cleanup_when_breaks_listed_raises(
     assert held
     for path in held:
         assert not path.exists(), f"scratch survived error: {path}"
+    assert (root / site.path).read_text(encoding="utf-8") == before
     assert not _scratch_dirs_under(root)
     assert not _nested_under(root)
 
@@ -352,7 +363,7 @@ def test_apply_with_system_temp_still_diffs_and_cleans(
 
 
 def test_copytree_ignores_leftover_apply_scratch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """A leftover conduit-apply-recheck-* under the repo must not be copied in."""
+    """File-scoped recheck must not copytree the repo (leftover scratch stays put)."""
     import conduit.apply.verify as verify_mod
     from conduit.apply.scratch import _SCRATCH_IGNORE
 
@@ -369,12 +380,19 @@ def test_copytree_ignores_leftover_apply_scratch(tmp_path: Path, monkeypatch: py
     assert "conduit-apply-*" in _SCRATCH_IGNORE
 
     seen: list[Path] = []
+    real_copytree = shutil.copytree
+    copy_calls: list[Path] = []
+
+    def tracking_copytree(src, dst, *args, **kwargs):
+        copy_calls.append(Path(src).resolve())
+        return real_copytree(src, dst, *args, **kwargs)
 
     def capture(scratch, site, *, span, fixtures, allow_network, original=""):
         seen.append(scratch)
-        assert not (scratch / "conduit-apply-recheck-stale").exists()
+        assert scratch.resolve() == root.resolve()
         return []
 
+    monkeypatch.setattr(shutil, "copytree", tracking_copytree)
     monkeypatch.setattr(verify_mod, "_breaks_listed", capture)
     site = sites_from_payload(_widget_payload())[0]
     remaining_breaks(
@@ -383,3 +401,5 @@ def test_copytree_ignores_leftover_apply_scratch(tmp_path: Path, monkeypatch: py
         (root / "pkg" / "run.py").read_text(encoding="utf-8"),
     )
     assert seen
+    assert root.resolve() not in copy_calls
+    assert (root / "conduit-apply-recheck-stale").exists()

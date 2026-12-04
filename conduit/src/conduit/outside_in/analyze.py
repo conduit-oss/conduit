@@ -51,11 +51,15 @@ def analyze_repo(
     service: str | None = None,
     extra_modules: tuple[str, ...] = (),
     specs: tuple[ServiceSpec, ...] | None = None,
+    only_rels: set[str] | frozenset[str] | None = None,
 ) -> ServiceMap:
     """Inventory external services and trace them inward.
 
     Python is the only language pass. JS/TS belongs here as a second
     analyzer that appends entries and chains, not as a parallel report.
+
+    ``only_rels`` limits parsing and chain extraction to those relative paths
+    (file-scoped apply recheck).
     """
     if specs is not None:
         selected = specs
@@ -64,7 +68,7 @@ def analyze_repo(
         if service:
             chosen = [expand_unknown_spec(root, spec) for spec in chosen]
         selected = tuple(chosen)
-    service_map = analyze_python(root, selected)
+    service_map = analyze_python(root, selected, only_rels=only_rels)
     return _drop_unreached(service_map)
 
 
