@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import errno
+import logging
 import os
 import re
 import shutil
@@ -15,6 +16,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger("conduit.apply.engine")
+
 
 from conduit.apply.client import ChatMessage, ModelClient
 from conduit.apply.config import TokenFactorySettings
@@ -225,6 +229,14 @@ class ApplyReport:
 
 
 def apply_sites(sites: list[ImpactSite], config: ApplyConfig) -> ApplyReport:
+    from conduit.apply.config import apply_budget_seconds
+    from conduit.impact.run import clear_release_diff_cache
+
+    clear_release_diff_cache()
+    if config.time_limit_seconds is None:
+        budget = apply_budget_seconds()
+        if budget is not None:
+            config = replace(config, time_limit_seconds=budget)
     report = ApplyReport()
     client = config.client
     owns_client = False
@@ -244,9 +256,22 @@ def apply_sites(sites: list[ImpactSite], config: ApplyConfig) -> ApplyReport:
             _fill_why(report)
             return report
         covered, texts = _one_per_function(config.root, selected)
+        started = time.monotonic()
         # Lines that import or construct a removed class go first, so later
         # rechecks resolve calls through the new client instead of the old one.
-        for site in sorted(selected, key=lambda item: not _names_removed_class(item)):
+        pending = list(sorted(selected, key=lambda item: not _names_removed_class(item)))
+        while pending:
+            if _mark_timed_out(config, started, report):
+                for rest in pending:
+                    report.results.append(
+                        SiteResult(
+                            site=rest,
+                            status=SiteStatus.SKIPPED,
+                            why="skipped: apply budget exhausted",
+                        )
+                    )
+                break
+            site = pending.pop(0)
             if id(site) in covered:
                 report.results.append(SiteResult(site=site, status=SiteStatus.SKIPPED, why=covered[id(site)]))
                 continue
@@ -310,7 +335,7 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                         SiteResult(
                             site=rest,
                             status=SiteStatus.SKIPPED,
-                            why="apply stopped: time limit",
+                            why="skipped: apply budget exhausted",
                         )
                     )
                 break
@@ -486,7 +511,9 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             site = accepted[key]["site"]
             if report.suite_blocked or report.timed_out:
                 # Suite never ran / apply stopped: keep the rewrite, never verified.
-                note = report.suite_blocked or "apply stopped: time limit; rewrite not verified"
+                note = report.suite_blocked or (
+                    "skipped: apply budget exhausted; rewrite not verified"
+                )
                 if why and why not in note:
                     note = f"{note} {why}"
                 report.results[slots[key]] = replace(
@@ -1486,7 +1513,9 @@ def _apply_one(
             _reject_missing_stored_methods(pack, patched, span)
             drops: dict[str, Any] = {}
             flows = _verify_site_cleared(config, site, patched, span, drops)
+            t_tests = time.perf_counter()
             tests_ok, test_err, record = _run_tests(config, site, patched)
+            log.debug("recheck tests: %.3fs", time.perf_counter() - t_tests)
             if not tests_ok:
                 feedback = trim_test_feedback(test_err or "tests failed")
                 last_error = feedback

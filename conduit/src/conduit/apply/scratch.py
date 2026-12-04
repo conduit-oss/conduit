@@ -8,6 +8,8 @@ cwd), ``copytree(root, scratch)`` nests the scratch into itself.
 from __future__ import annotations
 
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 _SCRATCH_IGNORE = (
@@ -40,6 +42,23 @@ def scratch_temp_parent(root: Path) -> Path:
     sibling = parent / f".conduit-scratch-{root.name}"
     sibling.mkdir(exist_ok=True)
     return sibling
+
+
+@contextmanager
+def scratch_file_overlay(root: Path, rel: str, content: str) -> Iterator[Path]:
+    """Yield a temp tree that contains only the patched file at ``rel``.
+
+    The original ``root`` stays read-only. File-scoped recheck scans this
+    overlay (one file) instead of copying the whole consumer tree.
+    """
+    with tempfile.TemporaryDirectory(
+        prefix="conduit-apply-recheck-", dir=str(scratch_temp_parent(root))
+    ) as tmp:
+        overlay = Path(tmp) / "tree"
+        target = overlay / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        yield overlay
 
 
 def _is_under(path: Path, root: Path) -> bool:

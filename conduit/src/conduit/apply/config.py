@@ -24,9 +24,26 @@ ENV_MODEL_SMALL = "CONDUIT_APPLY_MODEL_SMALL"
 ENV_MAX_TOKENS_PER_SITE = "CONDUIT_APPLY_MAX_TOKENS_PER_SITE"
 ENV_ENABLE_THINKING = "CONDUIT_APPLY_ENABLE_THINKING"
 ENV_ENABLE_THINKING_SMALL = "CONDUIT_APPLY_ENABLE_THINKING_SMALL"
+ENV_APPLY_BUDGET_SECONDS = "CONDUIT_APPLY_BUDGET_SECONDS"
 
 DEFAULT_MAX_TOKENS_PER_SITE = 8_000
 DEFAULT_MAX_ATTEMPTS = 3
+
+
+def apply_budget_seconds() -> float | None:
+    """Wall-clock apply budget from ``CONDUIT_APPLY_BUDGET_SECONDS``.
+
+    Unset or empty keeps today's behaviour (no budget). Invalid values are
+    ignored the same way.
+    """
+    raw = os.environ.get(ENV_APPLY_BUDGET_SECONDS)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
 
 
 @dataclass(frozen=True)
