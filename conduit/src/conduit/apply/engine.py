@@ -28,6 +28,7 @@ from conduit.apply.context import (
     assignment_storage_targets,
     build_context_pack,
     candidate_owner_for_method,
+    candidates_have_method_owner,
     class_body_field_span,
     enclosing_function,
     is_import_span,
@@ -3020,13 +3021,6 @@ def _reject_incomplete_return_shape(
 def _reject_missing_stored_methods(
     pack: ContextPack, patched: str, span: tuple[int, int]
 ) -> None:
-    """Reject storing a replacement that lacks methods dependents still call.
-
-    When the flagged site assigns a removed resource into a name / attribute /
-    dict key and the repo calls ``.method`` on that stored value elsewhere,
-    the rewrite must store an owner that exposes those methods (for example
-    ``client.chat.completions`` has ``create``; bare ``client`` does not).
-    """
     methods = pack.release_diff.get("dependent_methods") if isinstance(pack.release_diff, dict) else None
     if not isinstance(methods, list) or not methods:
         return
@@ -3043,7 +3037,9 @@ def _reject_missing_stored_methods(
     if not wanted:
         wanted = {
             (str(item.get("kind") or ""), str(item.get("key") or ""))
-            for item in assignment_storage_targets(pack.full_source, pack.site.line)
+            for item in assignment_storage_targets(
+                pack.full_source, pack.site.line, pack.site.symbol
+            )
             if item.get("kind") and item.get("key")
         }
     if not wanted:
@@ -3080,9 +3076,13 @@ def _reject_missing_stored_methods(
     def record(target: ast.AST, value: ast.AST | None) -> None:
         if value is None or not match_target(target):
             return
+        if isinstance(value, ast.Call):
+            return
         try:
             rhs = ast.unparse(value)
-        except Exception:  # noqa: BLE001 — unparse edge cases skip this node
+        except Exception:  # noqa: BLE001
+            return
+        if "(" in rhs:
             return
         stored.append(rhs)
 
@@ -3099,14 +3099,16 @@ def _reject_missing_stored_methods(
         return
     candidates = list(pack.candidates)
     for rhs in stored:
-        missing = [
-            method
-            for method in methods
-            if not stored_expr_exposes_method(rhs, str(method), candidates)
-        ]
+        missing: list[str] = []
+        for method in methods:
+            name = str(method)
+            if not candidates_have_method_owner(candidates, name):
+                continue
+            if not stored_expr_exposes_method(rhs, name, candidates):
+                missing.append(name)
         if not missing:
             continue
-        method = str(missing[0])
+        method = missing[0]
         good = owner_by_method.get(method) or ""
         if not good:
             for item in candidates:

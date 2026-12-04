@@ -59,10 +59,17 @@ def build_context_pack(root: Path, site: ImpactSite) -> ContextPack:
             if candidates:
                 release_diff["candidates"] = candidates
         release_diff["return_shape"] = shape
-    stored_targets = assignment_storage_targets(source, site.line)
+    stored_targets = assignment_storage_targets(source, site.line, site.symbol)
     storage_keys = [item["key"] for item in stored_targets]
     dependent = (
-        dependent_methods_on_stored(root, set(storage_keys)) if storage_keys else []
+        dependent_methods_on_stored(
+            root,
+            stored_targets,
+            local_source=source,
+            local_span=(span[2], span[3]),
+        )
+        if stored_targets
+        else []
     )
     if dependent:
         release_diff["dependent_methods"] = dependent
@@ -469,8 +476,26 @@ def name_uses(source: str, names: set[str], span: tuple[int, int]) -> list[dict]
     return sorted(found.values(), key=lambda item: (item["line"], item["name"]))
 
 
-def assignment_storage_targets(source: str, line: int) -> list[dict[str, str]]:
-    """Storage sites on ``line``: ``{kind, key}`` for name / attr / subscript."""
+def _bare_removed_symbol_value(value: ast.AST, symbol: str) -> bool:
+    if not symbol or isinstance(value, ast.Call):
+        return False
+    if not isinstance(value, (ast.Name, ast.Attribute)):
+        return False
+    try:
+        text = ast.unparse(value)
+    except Exception:  # noqa: BLE001
+        return False
+    if "(" in text:
+        return False
+    leaf = symbol.rsplit(".", 1)[-1]
+    if text == symbol or text == leaf:
+        return True
+    return text.endswith("." + leaf)
+
+
+def assignment_storage_targets(
+    source: str, line: int, removed_symbol: str = ""
+) -> list[dict[str, str]]:
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -502,6 +527,8 @@ def assignment_storage_targets(source: str, line: int) -> list[dict[str, str]]:
             end = getattr(node, "end_lineno", None) or start
             if not (start <= line <= end):
                 continue
+            if not _bare_removed_symbol_value(node.value, removed_symbol):
+                continue
             for target in node.targets:
                 from_target(target)
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
@@ -509,53 +536,99 @@ def assignment_storage_targets(source: str, line: int) -> list[dict[str, str]]:
             end = getattr(node, "end_lineno", None) or start
             if not (start <= line <= end):
                 continue
+            if not _bare_removed_symbol_value(node.value, removed_symbol):
+                continue
             from_target(node.target)
     return out
 
 
-def assignment_storage_keys(source: str, line: int) -> list[str]:
-    """Names, attributes, or string dict keys assigned on ``line``."""
-    return [item["key"] for item in assignment_storage_targets(source, line)]
+def assignment_storage_keys(
+    source: str, line: int, removed_symbol: str = ""
+) -> list[str]:
+    return [
+        item["key"]
+        for item in assignment_storage_targets(source, line, removed_symbol)
+    ]
 
 
-def dependent_methods_on_stored(root: Path, keys: set[str]) -> list[str]:
-    """Methods called as ``*.K.method(...)`` or ``*[K].method(...)`` in the repo."""
-    if not keys:
+def _method_on_keys(node: ast.Call, keys: set[str]) -> str | None:
+    if not isinstance(node.func, ast.Attribute):
+        return None
+    method = node.func.attr
+    base = node.func.value
+    if isinstance(base, ast.Attribute) and base.attr in keys:
+        return method
+    if isinstance(base, ast.Name) and base.id in keys:
+        return method
+    if isinstance(base, ast.Subscript):
+        sl = base.slice
+        if isinstance(sl, ast.Constant) and isinstance(sl.value, str) and sl.value in keys:
+            return method
+        if isinstance(sl, ast.Name) and sl.id in keys:
+            return method
+    return None
+
+
+def dependent_methods_on_stored(
+    root: Path,
+    targets: list[dict[str, str]] | set[str],
+    *,
+    local_source: str = "",
+    local_span: tuple[int, int] | None = None,
+) -> list[str]:
+    if not targets:
         return []
+    if isinstance(targets, set):
+        repo_keys = set(targets)
+        local_keys: set[str] = set()
+    else:
+        repo_keys = {
+            str(item.get("key") or "")
+            for item in targets
+            if item.get("kind") in {"attr", "subscript"} and item.get("key")
+        }
+        local_keys = {
+            str(item.get("key") or "")
+            for item in targets
+            if item.get("kind") == "name" and item.get("key")
+        }
     found: set[str] = set()
-    for file in sorted(root.rglob("*.py")):
-        rel = file.relative_to(root).as_posix()
-        parts = rel.split("/")
-        if any(part in _SKIP_DIRS or part.startswith(".") for part in parts[:-1]):
-            continue
-        try:
-            tree = ast.parse(file.read_text(encoding="utf-8"))
-        except (SyntaxError, UnicodeDecodeError, OSError, ValueError):
-            continue
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+    if repo_keys:
+        for file in sorted(root.rglob("*.py")):
+            rel = file.relative_to(root).as_posix()
+            parts = rel.split("/")
+            if any(part in _SKIP_DIRS or part.startswith(".") for part in parts[:-1]):
                 continue
-            method = node.func.attr
-            base = node.func.value
-            if isinstance(base, ast.Attribute) and base.attr in keys:
-                found.add(method)
-            elif isinstance(base, ast.Name) and base.id in keys:
-                found.add(method)
-            elif isinstance(base, ast.Subscript):
-                sl = base.slice
-                if isinstance(sl, ast.Constant) and isinstance(sl.value, str) and sl.value in keys:
+            try:
+                tree = ast.parse(file.read_text(encoding="utf-8"))
+            except (SyntaxError, UnicodeDecodeError, OSError, ValueError):
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                method = _method_on_keys(node, repo_keys)
+                if method:
                     found.add(method)
-                elif isinstance(sl, ast.Name) and sl.id in keys:
+    if local_keys and local_source and local_span is not None:
+        try:
+            tree = ast.parse(local_source)
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            start, end = local_span
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                line = getattr(node, "lineno", 0) or 0
+                if not (start <= line <= end):
+                    continue
+                method = _method_on_keys(node, local_keys)
+                if method:
                     found.add(method)
     return sorted(found)
 
 
 def candidate_owner_for_method(symbol: str, method: str) -> str:
-    """Owner path that exposes ``method`` for a candidate symbol, else empty.
-
-    ``pkg.Client().chat.completions.create`` → ``Client().chat.completions``.
-    A bare ``pkg.Client`` does not expose ``create``.
-    """
     sym = (symbol or "").strip()
     if not sym or not method or "." not in sym:
         return ""
@@ -576,7 +649,6 @@ def candidate_owner_for_method(symbol: str, method: str) -> str:
 def method_owners_from_candidates(
     candidates: list[dict], methods: list[str]
 ) -> list[dict[str, str]]:
-    """Rows naming which candidate owners expose each dependent method."""
     rows: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for method in methods:
@@ -596,7 +668,6 @@ def method_owners_from_candidates(
 def prefer_candidates_exposing_methods(
     candidates: list[dict], methods: list[str]
 ) -> list[dict]:
-    """Stable-reorder so candidates whose leaf is a dependent method come first."""
     if not candidates or not methods:
         return candidates
     wanted = set(methods)
@@ -605,8 +676,6 @@ def prefer_candidates_exposing_methods(
         symbol = str(item.get("symbol") or "")
         leaf = symbol.rsplit(".", 1)[-1].split("(", 1)[0]
         hit = 1 if leaf in wanted else 0
-        # Prefer longer owner paths among hits (Client().chat.completions.create
-        # over a same-leaf noise path).
         return (hit, hit * symbol.count("."))
 
     indexed = list(enumerate(candidates))
@@ -615,17 +684,14 @@ def prefer_candidates_exposing_methods(
 
 
 def normalize_store_expr(expr: str) -> str:
-    """Compare stored RHS paths ignoring package prefixes and Client()/client."""
     text = (expr or "").strip()
     if not text:
         return ""
-    # Drop a leading package. when the next segment looks like a type/ctor.
     parts = text.split(".")
     if len(parts) >= 2 and parts[0][:1].islower() and "(" not in parts[0]:
         nxt = parts[1].split("(", 1)[0]
         if nxt[:1].isupper() or parts[1].endswith("()"):
             text = ".".join(parts[1:])
-    # Client() and client compare equal at the root segment.
     chunks = text.split(".")
     if chunks:
         root = chunks[0]
@@ -635,15 +701,66 @@ def normalize_store_expr(expr: str) -> str:
     return ".".join(chunks)
 
 
+def _token_forms(token: str) -> set[str]:
+    base = token.split("(", 1)[0].lower()
+    forms = {base}
+    if len(base) > 3 and base.endswith("s") and not base.endswith("ss"):
+        forms.add(base[:-1])
+    else:
+        forms.add(base + "s")
+    return forms
+
+
+def _candidate_segments(symbol: str, method: str) -> list[str]:
+    sym = (symbol or "").strip()
+    leaf = sym.rsplit(".", 1)[-1].split("(", 1)[0] if sym else ""
+    if not sym or leaf != method:
+        return []
+    owner = sym.rsplit(".", 1)[0]
+    return [part.split("(", 1)[0] for part in owner.split(".") if part]
+
+
+def _trailing_path_matches(stored: str, symbol: str, method: str) -> bool:
+    parts = [p for p in normalize_store_expr(stored).split(".") if p]
+    if len(parts) < 2:
+        return False
+    trail = parts[1:]
+    segments = _candidate_segments(symbol, method)
+    if not segments:
+        return False
+    folded_owner = [_token_forms(part) for part in segments]
+    folded_trail = [_token_forms(part) for part in trail]
+    for index in range(len(folded_owner) - len(folded_trail) + 1):
+        window = folded_owner[index : index + len(folded_trail)]
+        if all(a & b for a, b in zip(window, folded_trail)):
+            return True
+    last = folded_trail[-1]
+    return any(last & forms for forms in folded_owner)
+
+
 def stored_expr_exposes_method(
     expr: str, method: str, candidates: list[dict]
 ) -> bool:
-    """True when ``expr`` matches a candidate owner that exposes ``method``."""
-    want = normalize_store_expr(expr)
-    if not want or not method:
+    text = (expr or "").strip()
+    if not text or not method:
+        return False
+    if text.endswith(")") and "(" in text:
+        return False
+    want = normalize_store_expr(text)
+    if not want:
         return False
     for item in candidates:
-        owner = candidate_owner_for_method(str(item.get("symbol") or ""), method)
+        symbol = str(item.get("symbol") or "")
+        owner = candidate_owner_for_method(symbol, method)
         if owner and normalize_store_expr(owner) == want:
             return True
+        if _trailing_path_matches(want, symbol, method):
+            return True
     return False
+
+
+def candidates_have_method_owner(candidates: list[dict], method: str) -> bool:
+    return any(
+        candidate_owner_for_method(str(item.get("symbol") or ""), method)
+        for item in candidates
+    )
