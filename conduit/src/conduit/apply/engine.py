@@ -28,6 +28,7 @@ from conduit.apply.context import (
     module_statement,
     name_uses,
     removed_names,
+    span_consumes_call_result,
 )
 from conduit.apply.feedback import trim_test_feedback
 from conduit.apply.inventory import (
@@ -46,6 +47,7 @@ from conduit.apply.unused import drop_unused_imports
 from conduit.apply.splice import (
     ModelEdit,
     PatchError,
+    dedupe_added_imports,
     parse_model_edit,
     resolve_line_edits,
     splice_edit_with_span,
@@ -1004,7 +1006,8 @@ def _rebuild(scratch: Path, originals: dict[str, str], accepted: dict[int, dict[
                 raise PatchError("site line not found")
             pack = build_context_pack(scratch, moved)
             patched, _diff, span = splice_edit_with_span(pack, sink["edit"])
-            patched, _span = drop_unused_imports(pack.full_source, patched, span, path, scratch)
+            patched, span = drop_unused_imports(pack.full_source, patched, span, path, scratch)
+            patched, _span = dedupe_added_imports(pack.full_source, patched, span)
         except (PatchError, ContextError):
             accepted.pop(key)
             continue
@@ -1462,6 +1465,9 @@ def _apply_one(
             stripped = _drop_fresh_literal_kwargs(pack, patched, span)
             if stripped != patched:
                 patched, diff = stripped, unified_diff_for(pack.file_path, pack.full_source, stripped)
+            deduped, span = dedupe_added_imports(pack.full_source, patched, span)
+            if deduped != patched:
+                patched, diff = deduped, unified_diff_for(pack.file_path, pack.full_source, deduped)
             last_diff = diff
             repeated = _repeated_decorator(patched, span)
             if repeated:
@@ -2923,6 +2929,12 @@ def _with_return_shape_hint(message: str, pack: ContextPack) -> str:
     if not shape:
         shape = dict(pack.site.return_shape or {})
     fields = [str(item) for item in (shape.get("attributes") or []) if item]
+    consumes = span_consumes_call_result(
+        pack.full_source, pack.function_start_line, pack.function_end_line
+    )
+    if not consumes:
+        # Nested paths only belong in feedback for sites that index the result.
+        fields = [item for item in fields if "[" not in item]
     if not fields:
         return message
     joined = ", ".join(fields)
@@ -2942,7 +2954,16 @@ def _with_return_shape_hint(message: str, pack: ContextPack) -> str:
 def _reject_incomplete_return_shape(
     pack: ContextPack, patched: str, span: tuple[int, int]
 ) -> None:
-    """Require nested return_shape paths when the note publishes them."""
+    """Require nested return_shape paths when the note publishes them.
+
+    Only for sites whose original span consumes the call result (attribute or
+    subscript on the call / a name bound from it). Alias lines, bare
+    ``return <call>`` pass-throughs, and assignment targets are skipped.
+    """
+    if not span_consumes_call_result(
+        pack.full_source, pack.function_start_line, pack.function_end_line
+    ):
+        return
     shape = pack.release_diff.get("return_shape") if isinstance(pack.release_diff, dict) else None
     if not isinstance(shape, dict) or not shape:
         shape = dict(pack.site.return_shape or {})

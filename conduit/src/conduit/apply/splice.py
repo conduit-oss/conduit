@@ -330,6 +330,55 @@ def _reindent_function_lines(function_source: str, indent: str) -> list[str]:
     return out or [indent + "pass\n"]
 
 
+def dedupe_added_imports(
+    original: str, patched: str, span: tuple[int, int]
+) -> tuple[str, tuple[int, int]]:
+    """Drop module-level imports the rewrite duplicated; keep the first copy.
+
+    Only removes a top-level import that is identical (normalized names/aliases)
+    to an earlier top-level import when the extra copy was not already present
+    in ``original``. Original duplicates, nested imports (functions / ``try`` /
+    ``if TYPE_CHECKING``), and unrelated import order are left alone.
+    """
+    try:
+        old_tree, new_tree = ast.parse(original), ast.parse(patched)
+    except SyntaxError:
+        return patched, span
+
+    def fingerprints(tree: ast.Module) -> list[tuple[int, int, str]]:
+        found: list[tuple[int, int, str]] = []
+        for node in tree.body:
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            start = node.lineno
+            end = getattr(node, "end_lineno", None) or start
+            found.append((start, end, ast.unparse(node)))
+        return found
+
+    old_count: dict[str, int] = {}
+    for _start, _end, key in fingerprints(old_tree):
+        old_count[key] = old_count.get(key, 0) + 1
+
+    seen: dict[str, int] = {}
+    drop: set[int] = set()
+    for start, end, key in fingerprints(new_tree):
+        limit = max(old_count.get(key, 0), 1)
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] > limit:
+            drop.update(range(start, end + 1))
+    if not drop:
+        return patched, span
+
+    lines = patched.splitlines(keepends=True)
+    removed_before = sum(1 for number in drop if number < span[0])
+    kept = "".join(line for index, line in enumerate(lines, 1) if index not in drop)
+    try:
+        ast.parse(kept)
+    except SyntaxError:
+        return patched, span
+    return kept, (span[0] - removed_before, span[1] - removed_before)
+
+
 def _normalize_import(line: str) -> str:
     return " ".join(line.strip().split())
 

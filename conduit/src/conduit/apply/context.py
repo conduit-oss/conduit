@@ -48,7 +48,15 @@ def build_context_pack(root: Path, site: ImpactSite) -> ContextPack:
             shape = dict(top)
     if not shape and site.kind == "response_shape":
         shape = _response_shape_from_change(site)
+    consumes = span_consumes_call_result(source, span[2], span[3])
     if shape:
+        # Nested paths (choices[0].message.content) only help sites that index the
+        # call result. Alias / pass-through / assignment sites must not see them.
+        if not consumes:
+            shape = _without_nested_attrs(shape)
+            candidates = [_without_nested_candidate(item) for item in candidates]
+            if candidates:
+                release_diff["candidates"] = candidates
         release_diff["return_shape"] = shape
     names = removed_names(source, site)
     uses = name_uses(source, names, (span[2], span[3])) if names else []
@@ -284,6 +292,84 @@ def _response_shape_from_change(site: ImpactSite) -> dict:
         "new_kind": site.new_signature or "",
         "attributes": fields,
     }
+
+
+def _without_nested_attrs(shape: dict) -> dict:
+    out = dict(shape)
+    out["attributes"] = [
+        item for item in (shape.get("attributes") or []) if "[" not in str(item)
+    ]
+    return out
+
+
+def _without_nested_candidate(item: dict) -> dict:
+    note = item.get("return_shape")
+    if not isinstance(note, dict):
+        return item
+    out = dict(item)
+    out["return_shape"] = _without_nested_attrs(note)
+    return out
+
+
+def span_consumes_call_result(source: str, start_line: int, end_line: int) -> bool:
+    """True when the original span indexes or attribute-reads a call result.
+
+    Alias lines without a call, bare ``return <call>`` pass-throughs, and
+    assignment targets (monkeypatch) are not consumers — nested return_shape
+    paths must not be required for them.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+
+    def in_span(node: ast.AST) -> bool:
+        line = getattr(node, "lineno", None)
+        return line is not None and start_line <= line <= end_line
+
+    bound: set[str] = set()
+    for node in ast.walk(tree):
+        if not in_span(node):
+            continue
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    bound.add(target.id)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.target, ast.Name)
+        ):
+            bound.add(node.target.id)
+
+    def reads_result(node: ast.AST) -> bool:
+        parent = parents.get(node)
+        if parent is None:
+            return False
+        if isinstance(parent, ast.Subscript) and parent.value is node:
+            return True
+        if isinstance(parent, ast.Attribute) and parent.value is node:
+            return not isinstance(getattr(parent, "ctx", None), ast.Store)
+        return False
+
+    for node in ast.walk(tree):
+        if not in_span(node):
+            continue
+        if isinstance(node, ast.Call) and reads_result(node):
+            return True
+        if (
+            isinstance(node, ast.Name)
+            and node.id in bound
+            and isinstance(getattr(node, "ctx", None), ast.Load)
+            and reads_result(node)
+        ):
+            return True
+    return False
 
 
 def removed_names(source: str, site: ImpactSite) -> set[str]:
