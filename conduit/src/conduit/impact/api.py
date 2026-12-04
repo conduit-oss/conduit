@@ -1906,6 +1906,8 @@ def _return_type_public_attrs(mods: dict[str, _Mod], qual: str) -> tuple[str, ..
 
     Dynamic ``type(..., {keys})`` / ``SimpleNamespace(...)`` yields those keys.
     A constructed or annotated class yields its public fields and properties.
+    When a top-level field is a sequence of typed objects, also include one
+    level of element paths (``choices[0].message.content``).
     """
     if not qual:
         return ()
@@ -1934,9 +1936,14 @@ def _attrs_from_returns(
     ordered: list[str] = []
     for expr in _return_exprs(node):
         for name in _attrs_from_expr(mod, expr, assigns, mods, depth=0):
-            if name and name not in seen and _public(name):
-                seen.add(name)
-                ordered.append(name)
+            if not name or name in seen:
+                continue
+            # Nested paths (``choices[0].message.content``) are guidance strings.
+            head = name.split("[", 1)[0].split(".", 1)[0]
+            if not _public(head):
+                continue
+            seen.add(name)
+            ordered.append(name)
     return tuple(ordered)
 
 
@@ -1957,16 +1964,28 @@ def _attrs_from_expr(
         if dynamic:
             return dynamic
         dotted = _dotted(mod, expr.func)
-        return list(_class_public_attrs(mods, dotted))
+        top = list(_class_public_attrs(mods, dotted))
+        nested = _sequence_element_paths(mod, expr, assigns, mods, class_qual=dotted, depth=depth)
+        return _unique_attrs(top + nested)
     if isinstance(expr, ast.Name) and expr.id in assigns:
         found: list[str] = []
         for value in assigns[expr.id]:
             found.extend(_attrs_from_expr(mod, value, assigns, mods, depth=depth + 1))
-        return found
+        return _unique_attrs(found)
     dotted = _dotted(mod, expr)
     if dotted:
         return list(_class_public_attrs(mods, dotted))
     return []
+
+
+def _unique_attrs(names: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for name in names:
+        if name and name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out
 
 
 def _dynamic_object_attr_names(node: ast.Call) -> list[str]:
@@ -1986,11 +2005,241 @@ def _type_build_attr_names(node: ast.Call) -> list[str]:
     namespace = node.args[2]
     if not isinstance(namespace, ast.Dict):
         return []
-    return [
-        key.value
-        for key in namespace.keys
-        if isinstance(key, ast.Constant) and isinstance(key.value, str) and _public(key.value)
-    ]
+    out: list[str] = []
+    for key, value in zip(namespace.keys, namespace.values):
+        if not (isinstance(key, ast.Constant) and isinstance(key.value, str) and _public(key.value)):
+            continue
+        name = key.value
+        out.append(name)
+        for path in _namespace_value_paths(value):
+            if path.startswith("[0]"):
+                out.append(f"{name}{path}")
+            elif path.startswith(name):
+                out.append(path)
+            else:
+                out.append(f"{name}.{path}")
+    return out
+
+
+def _namespace_value_paths(value: ast.AST | None) -> list[str]:
+    """Nested guidance paths under a ``type(..., {field: value})`` entry."""
+    if value is None:
+        return []
+    if isinstance(value, (ast.List, ast.Tuple)) and value.elts:
+        nested: list[str] = []
+        for elt in value.elts:
+            for path in _object_field_paths_from_expr(elt, depth=0):
+                nested.append(f"[0].{path}" if path else "[0]")
+        return nested
+    return [path for path in _object_field_paths_from_expr(value, depth=0) if path]
+
+
+def _object_field_paths_from_expr(expr: ast.AST | None, *, depth: int) -> list[str]:
+    """Dotted field paths for a dynamically built object expression."""
+    if expr is None or depth > 6:
+        return []
+    if isinstance(expr, ast.Call):
+        if isinstance(expr.func, ast.Call) and _call_name_is(expr.func.func, "type"):
+            return _type_build_nested_only(expr.func)
+        if _call_name_is(expr.func, "type"):
+            return _type_build_nested_only(expr)
+        if _call_name_is(expr.func, "SimpleNamespace"):
+            return [
+                kw.arg
+                for kw in expr.keywords
+                if isinstance(kw.arg, str) and _public(kw.arg)
+            ]
+    return []
+
+
+def _type_build_nested_only(node: ast.Call) -> list[str]:
+    """Attribute paths inside a ``type`` namespace (no top-level duplication)."""
+    if not _call_name_is(node.func, "type") or len(node.args) < 3:
+        return []
+    namespace = node.args[2]
+    if not isinstance(namespace, ast.Dict):
+        return []
+    out: list[str] = []
+    for key, value in zip(namespace.keys, namespace.values):
+        if not (isinstance(key, ast.Constant) and isinstance(key.value, str) and _public(key.value)):
+            continue
+        name = key.value
+        nested = _namespace_value_paths(value)
+        if nested:
+            for path in nested:
+                if path.startswith("[0]"):
+                    out.append(f"{name}{path}")
+                else:
+                    out.append(f"{name}.{path}")
+        else:
+            out.append(name)
+    return out
+
+
+def _sequence_element_paths(
+    mod: _Mod,
+    call: ast.Call,
+    assigns: dict[str, list[ast.AST]],
+    mods: dict[str, _Mod],
+    *,
+    class_qual: str,
+    depth: int,
+) -> list[str]:
+    """``field[0].…`` paths when a constructed field is a sequence of typed objects."""
+    if not class_qual or depth > 6:
+        return []
+    init = _class_init(mods, class_qual)
+    if init is None:
+        return []
+    bound = _bind_init_values(init, call)
+    field_of = _init_self_fields(init)
+    paths: list[str] = []
+    for attr, param in field_of.items():
+        value = bound.get(param)
+        if value is None:
+            continue
+        for element_path in _sequence_element_attr_paths(mod, value, assigns, mods, depth=depth + 1):
+            paths.append(f"{attr}[0].{element_path}" if element_path else f"{attr}[0]")
+    return paths
+
+
+def _sequence_element_attr_paths(
+    mod: _Mod,
+    value: ast.AST | None,
+    assigns: dict[str, list[ast.AST]],
+    mods: dict[str, _Mod],
+    *,
+    depth: int,
+) -> list[str]:
+    if value is None or depth > 6:
+        return []
+    if isinstance(value, ast.Name) and value.id in assigns:
+        found: list[str] = []
+        for expr in assigns[value.id]:
+            found.extend(_sequence_element_attr_paths(mod, expr, assigns, mods, depth=depth + 1))
+        return _unique_attrs(found)
+    if isinstance(value, (ast.List, ast.Tuple)):
+        found: list[str] = []
+        for elt in value.elts:
+            found.extend(_object_field_paths(mod, elt, assigns, mods, depth=depth + 1))
+        return _unique_attrs(found)
+    return []
+
+
+def _object_field_paths(
+    mod: _Mod,
+    expr: ast.AST | None,
+    assigns: dict[str, list[ast.AST]],
+    mods: dict[str, _Mod],
+    *,
+    depth: int,
+) -> list[str]:
+    """Paths into a typed object (``body``, ``message.content``); no further sequences."""
+    if expr is None or depth > 6:
+        return []
+    if isinstance(expr, ast.Await):
+        return _object_field_paths(mod, expr.value, assigns, mods, depth=depth + 1)
+    if isinstance(expr, ast.Name) and expr.id in assigns:
+        found: list[str] = []
+        for value in assigns[expr.id]:
+            found.extend(_object_field_paths(mod, value, assigns, mods, depth=depth + 1))
+        return _unique_attrs(found)
+    if isinstance(expr, ast.Call):
+        dynamic = _object_field_paths_from_expr(expr, depth=depth)
+        if dynamic:
+            return dynamic
+        dotted = _dotted(mod, expr.func)
+        init = _class_init(mods, dotted)
+        if init is None:
+            return list(_class_public_attrs(mods, dotted))
+        bound = _bind_init_values(init, expr)
+        field_of = _init_self_fields(init)
+        paths: list[str] = []
+        for attr, param in field_of.items():
+            if not _public(attr):
+                continue
+            child = bound.get(param)
+            nested = _object_field_paths(mod, child, assigns, mods, depth=depth + 1) if child is not None else []
+            if nested and child is not None and _looks_like_object(child, assigns, mods, mod):
+                for item in nested:
+                    paths.append(f"{attr}.{item}")
+            else:
+                paths.append(attr)
+        return paths or list(_class_public_attrs(mods, dotted))
+    dotted = _dotted(mod, expr)
+    if dotted:
+        return list(_class_public_attrs(mods, dotted))
+    return []
+
+
+def _looks_like_object(
+    expr: ast.AST,
+    assigns: dict[str, list[ast.AST]],
+    mods: dict[str, _Mod],
+    mod: _Mod,
+) -> bool:
+    if isinstance(expr, ast.Call):
+        if _dynamic_object_attr_names(expr):
+            return True
+        dotted = _dotted(mod, expr.func)
+        return bool(dotted and _class_init(mods, dotted) is not None)
+    if isinstance(expr, ast.Name) and expr.id in assigns:
+        return any(_looks_like_object(value, assigns, mods, mod) for value in assigns[expr.id])
+    return False
+
+
+def _class_init(mods: dict[str, _Mod], dotted: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    node = _find_class(mods, dotted)
+    if node is None:
+        return None
+    for child in node.body:
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == "__init__":
+            return child
+    return None
+
+
+def _init_self_fields(init: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, str]:
+    """``self.attr -> param`` when ``__init__`` assigns a parameter onto ``self``."""
+    params = {arg.arg for arg in list(init.args.args) + list(init.args.kwonlyargs)}
+    params.discard("self")
+    fields: dict[str, str] = {}
+    for stmt in _walk_function(init):
+        if isinstance(stmt, ast.Assign):
+            value_name = stmt.value.id if isinstance(stmt.value, ast.Name) else ""
+            if value_name not in params:
+                continue
+            for target in stmt.targets:
+                if (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "self"
+                    and _public(target.attr)
+                ):
+                    fields.setdefault(target.attr, value_name)
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Attribute)
+            and isinstance(stmt.target.value, ast.Name)
+            and stmt.target.value.id == "self"
+            and isinstance(stmt.value, ast.Name)
+            and stmt.value.id in params
+            and _public(stmt.target.attr)
+        ):
+            fields.setdefault(stmt.target.attr, stmt.value.id)
+    return fields
+
+
+def _bind_init_values(init: ast.FunctionDef | ast.AsyncFunctionDef, call: ast.Call) -> dict[str, ast.AST]:
+    """Map ``__init__`` parameter names to the values passed at ``call``."""
+    positional = [arg.arg for arg in init.args.args if arg.arg != "self"]
+    bound: dict[str, ast.AST] = {}
+    for index, arg in enumerate(call.args):
+        if index < len(positional):
+            bound[positional[index]] = arg
+    for keyword in call.keywords:
+        if isinstance(keyword.arg, str):
+            bound[keyword.arg] = keyword.value
+    return bound
 
 
 def _class_public_attrs(mods: dict[str, _Mod], dotted: str) -> tuple[str, ...]:
