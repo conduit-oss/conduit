@@ -21,8 +21,14 @@ from conduit.apply.context_bundle import (
     SignatureInfo,
 )
 from conduit.apply.feedback import trim_test_feedback
+from conduit.apply.inventory import build_inventory, format_inventory_line
 from conduit.apply.models import ImpactSite, SiteResult, SiteStatus
 from conduit.apply.scratch import _SCRATCH_IGNORE, scratch_temp_parent
+from conduit.apply.signatures import (
+    format_usage_example_block,
+    new_release_wheel,
+    usage_examples_for,
+)
 from conduit.apply.splice import unified_diff_for
 from conduit.apply.testmap import (
     changed_line_numbers,
@@ -53,6 +59,7 @@ class _LoopState:
     attempts: int = 0
     escalate_reason: str = ""
     test_scope: str = ""
+    edit_checked_by_tests: bool = False
 
 
 def run_apply_loop(
@@ -155,7 +162,11 @@ def run_apply_loop(
             report.tokens_used = state.tokens_used
             escalate = _human_signal(plan_payload)
             if escalate:
-                return _escalate_all(report, sites, state, escalate)
+                if state.edit_checked_by_tests:
+                    return _escalate_all(report, sites, state, escalate)
+                feedback = _early_giveup_feedback(escalate)
+                state.last_error = escalate
+                continue
 
             act_payload, act_tokens = _act(
                 client, settings, bundle, sites, state, feedback
@@ -164,7 +175,11 @@ def run_apply_loop(
             report.tokens_used = state.tokens_used
             escalate = _human_signal(act_payload)
             if escalate:
-                return _escalate_all(report, sites, state, escalate)
+                if state.edit_checked_by_tests:
+                    return _escalate_all(report, sites, state, escalate)
+                feedback = _early_giveup_feedback(escalate)
+                state.last_error = escalate
+                continue
 
             applied, apply_error = _apply_edits(
                 scratch, state, act_payload, allowed, protected
@@ -212,6 +227,7 @@ def run_apply_loop(
                 final=final,
                 sites=sites,
             )
+            state.edit_checked_by_tests = True
             state.test_scope = scope
             report.test_scope = scope
             if ok:
@@ -349,7 +365,11 @@ def _bundle_from_apply(sites: list[ImpactSite], config: Any) -> ContextBundle:
         )
         for site in sites
     )
-    blob = f"{change!r}\n{guide!r}\n{old_signatures!r}\n{new_signatures!r}"
+    sdk_inventory, new_usage_example = _sdk_context_from_sites(sites, config)
+    blob = (
+        f"{change!r}\n{guide!r}\n{old_signatures!r}\n{new_signatures!r}\n"
+        f"{sdk_inventory!r}\n{new_usage_example!r}"
+    )
     return ContextBundle(
         change=change,
         guide=guide,
@@ -359,7 +379,57 @@ def _bundle_from_apply(sites: list[ImpactSite], config: Any) -> ContextBundle:
         test_command=config.test_cmd or "",
         protected_paths=protected,
         approx_tokens=max(1, len(blob) // 4),
+        sdk_inventory=sdk_inventory,
+        new_usage_example=new_usage_example,
     )
+
+
+def _sdk_context_from_sites(
+    sites: list[ImpactSite], config: Any
+) -> tuple[tuple[str, ...], str]:
+    if not sites:
+        return (), ""
+    package = sites[0].dependency or ""
+    related = []
+    symbols: list[str] = []
+    for site in sites:
+        related.extend(
+            [
+                site.symbol,
+                site.expr,
+                site.old_signature,
+                site.new_signature,
+                site.change,
+            ]
+        )
+        if site.symbol:
+            symbols.append(site.symbol)
+        if site.new_signature:
+            symbols.append(site.new_signature)
+    inventory: tuple[str, ...] = ()
+    if package:
+        try:
+            inventory = tuple(
+                build_inventory(
+                    package,
+                    related=related,
+                    file_imports="",
+                )
+            )
+        except Exception:  # noqa: BLE001
+            inventory = ()
+    usage = ""
+    try:
+        wheel = new_release_wheel(
+            package,
+            sites[0].to_version,
+            fixtures=getattr(config, "fixtures", None),
+            allow_network=bool(getattr(config, "allow_network", False)),
+        )
+        usage = format_usage_example_block(usage_examples_for(wheel, symbols))
+    except Exception:  # noqa: BLE001
+        usage = ""
+    return inventory, usage
 
 
 def _sites_from_bundle(bundle: ContextBundle) -> list[ImpactSite]:
@@ -453,6 +523,30 @@ def _discover_test_paths(root: Path) -> set[str]:
     return found
 
 
+def _sdk_prompt_bits(bundle: ContextBundle) -> tuple[str, dict[str, Any]]:
+    inventory_line = format_inventory_line(bundle.sdk_inventory)
+    usage_block = (bundle.new_usage_example or "").strip()
+    system_extra = ""
+    if inventory_line:
+        system_extra += (
+            " When target_sdk_inventory is present, prefer those real public names "
+            "from the new SDK; do not invent import paths or names."
+        )
+    if usage_block:
+        system_extra += (
+            " When target_sdk_usage_example is present, mirror that new-SDK call "
+            "pattern; do not invent a different usage style."
+        )
+    user_extra: dict[str, Any] = {}
+    if inventory_line:
+        user_extra["sdk_inventory"] = list(bundle.sdk_inventory)
+        user_extra["target_sdk_inventory"] = inventory_line
+    if usage_block:
+        user_extra["new_usage_example"] = usage_block
+        user_extra["target_sdk_usage_example"] = usage_block
+    return system_extra, user_extra
+
+
 def _think(
     client: ModelClient,
     settings: TokenFactorySettings,
@@ -461,6 +555,7 @@ def _think(
     state: _LoopState,
     feedback: str,
 ) -> tuple[dict[str, Any], int]:
+    system_extra, user_extra = _sdk_prompt_bits(bundle)
     system = (
         "You plan a migration fix for one or more Python call sites.\n"
         "Respond with JSON only:\n"
@@ -471,6 +566,7 @@ def _think(
         '{"needs_human": true, "kind": "missing_api", "reason": "..."}.\n'
         "If a value needs a human decision, respond "
         '{"needs_human": true, "kind": "human_decision", "reason": "..."}.'
+        + system_extra
     )
     user = {
         "change": _jsonable(bundle.change),
@@ -480,6 +576,7 @@ def _think(
         "new_signatures": _jsonable(bundle.new_signatures),
         "files": {path: state.current.get(path, "") for path in sorted(state.current)},
         "feedback": feedback,
+        **user_extra,
     }
     result = client.chat(
         model=settings.model,
@@ -509,6 +606,7 @@ def _act(
     state: _LoopState,
     feedback: str,
 ) -> tuple[dict[str, Any], int]:
+    system_extra, user_extra = _sdk_prompt_bits(bundle)
     system = (
         "You apply a migration fix by returning full new file contents.\n"
         "Respond with JSON only:\n"
@@ -518,6 +616,7 @@ def _act(
         '{"needs_human": true, "kind": "missing_api", "reason": "..."}.\n'
         "If a value needs a human decision, respond "
         '{"needs_human": true, "kind": "human_decision", "reason": "..."}.'
+        + system_extra
     )
     user = {
         "plan": state.plan_text,
@@ -529,6 +628,7 @@ def _act(
         "new_signatures": _jsonable(bundle.new_signatures),
         "files": {path: state.current.get(path, "") for path in sorted(state.current)},
         "feedback": feedback,
+        **user_extra,
     }
     result = client.chat(
         model=settings.model,
@@ -541,6 +641,14 @@ def _act(
         enable_thinking=settings.enable_thinking,
     )
     return _parse_json_object(result.content), result.total_tokens
+
+
+def _early_giveup_feedback(reason: str) -> str:
+    return (
+        f"Previous reply gave up ({reason}). Do not give up yet: propose a real "
+        "edit and let tests check it first. The new SDK's exports are listed in "
+        "the context (target_sdk_inventory / sdk_inventory)."
+    )
 
 
 def _site_brief(site: ImpactSite) -> dict[str, Any]:
