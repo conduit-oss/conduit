@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from conduit.impact.service_model import operation_matches
 from conduit.impact.model import ApiChange, Impact, SiteHit
+from conduit.impact.service_model import operation_matches
 from conduit.outside_in.graph import min_confidence
 from conduit.outside_in.model import Chain
 
@@ -25,9 +25,13 @@ def intersect(
     # Two removed symbols can share one detail and one call. Emit that
     # file:line once per change text. A different change on the same line stays.
     emitted: set[tuple] = set()
-    ordered = sorted(changes, key=lambda item: (0 if item.confidence != "low" else 1, item.detail))
+    ordered = sorted(
+        changes, key=lambda item: (0 if item.confidence != "low" else 1, item.detail)
+    )
     for change in ordered:
-        if change.confidence == "low" and any(change.old and change.old == old for old, _site in covered):
+        if change.confidence == "low" and any(
+            change.old and change.old == old for old, _site in covered
+        ):
             continue
         sites = _sites(
             change,
@@ -90,7 +94,9 @@ def _sites(
     found: list[SiteHit] = []
     seen: set[tuple[str, int, str]] = set()
     for chain in chains:
-        confidence = _match(change, chain, peers, return_classes, surviving, methods or {})
+        confidence = _match(
+            change, chain, peers, return_classes, surviving, methods or {}
+        )
         if confidence is None:
             continue
         origins = _param_origin_hits(change, chain, confidence)
@@ -170,7 +176,10 @@ def _match(
         return _webhook_match(change, chain)
     if change.source == "service-model":
         return _service_model_match(change, chain)
-    if change.source == "openapi" or change.kind in {"endpoint_removed", "endpoint_renamed"}:
+    if change.source == "openapi" or change.kind in {
+        "endpoint_removed",
+        "endpoint_renamed",
+    }:
         return _http_match(change, chain)
     if chain.kind in {"version_gate", "http_call", "http_response"}:
         return None
@@ -205,7 +214,12 @@ def _http_match(change: ApiChange, chain: Chain) -> str | None:
         if not name or _param_used(chain, name):
             return None
         return min_confidence(change.confidence, chain.confidence)
-    if change.kind not in {"field_removed", "field_renamed", "param_removed", "param_renamed"}:
+    if change.kind not in {
+        "field_removed",
+        "field_renamed",
+        "param_removed",
+        "param_renamed",
+    }:
         return None
     name = change.old or change.new
     response = "response field" in (change.detail or "")
@@ -226,8 +240,12 @@ def _webhook_match(change: ApiChange, chain: Chain) -> str | None:
     for field in fields:
         if field == change.symbol or field == change.old:
             return min_confidence(change.confidence, chain.confidence)
-        if change.symbol and (field.endswith("." + change.symbol) or change.symbol.endswith("." + field)):
-            return min_confidence(min_confidence(change.confidence, "medium"), chain.confidence)
+        if change.symbol and (
+            field.endswith("." + change.symbol) or change.symbol.endswith("." + field)
+        ):
+            return min_confidence(
+                min_confidence(change.confidence, "medium"), chain.confidence
+            )
     return None
 
 
@@ -280,21 +298,50 @@ def _python_match(
         )
         if how is None:
             return None
-        base = change.confidence if how == "exact" else min_confidence(change.confidence, "medium")
+        base = (
+            change.confidence
+            if how == "exact"
+            else min_confidence(change.confidence, "medium")
+        )
         return min_confidence(base, chain.confidence)
     if chain.kind.endswith("_response"):
         # A removed call's result object goes with it: an attribute read on
         # that result (``.body``, ``.errors``) breaks. Plain subscripts are left
         # to response_shape changes.
-        if change.kind != "removed" or not any(field.startswith(".") for field in chain.response_fields):
+        if change.kind != "removed" or not any(
+            field.startswith(".") for field in chain.response_fields
+        ):
             return None
-        how = _method_match(chain.sdk_method, change.symbol, change, peers, return_classes, surviving, methods)
-        return None if how is None else min_confidence(min_confidence(change.confidence, "medium"), chain.confidence)
-    if chain.kind.endswith(("_alias", "_import")) and change.kind not in {"removed", "renamed"}:
+        how = _method_match(
+            chain.sdk_method,
+            change.symbol,
+            change,
+            peers,
+            return_classes,
+            surviving,
+            methods,
+        )
+        return (
+            None
+            if how is None
+            else min_confidence(
+                min_confidence(change.confidence, "medium"), chain.confidence
+            )
+        )
+    if chain.kind.endswith(("_alias", "_import")) and change.kind not in {
+        "removed",
+        "renamed",
+    }:
         # An import line only breaks when the imported name (or module) is gone.
         return None
     how = _method_match(
-        chain.sdk_method, change.symbol, change, peers, return_classes, surviving, methods
+        chain.sdk_method,
+        change.symbol,
+        change,
+        peers,
+        return_classes,
+        surviving,
+        methods,
     )
     if how is None and change.kind == "param_renamed" and "." not in change.symbol:
         if _param_used(chain, change.old):
@@ -302,7 +349,11 @@ def _python_match(
         return None
     if how is None:
         return None
-    base = change.confidence if how == "exact" else min_confidence(change.confidence, "medium")
+    base = (
+        change.confidence
+        if how == "exact"
+        else min_confidence(change.confidence, "medium")
+    )
     if change.kind in {"param_removed", "param_renamed", "param_added"}:
         name = change.old or change.new
         if name and not _param_used(chain, name):
@@ -370,7 +421,9 @@ def _method_match(
     same = [
         item
         for item in peers
-        if item.kind == change.kind and item.source == change.source and _last_two(item.symbol) == pair
+        if item.kind == change.kind
+        and item.source == change.source
+        and _last_two(item.symbol) == pair
     ]
     if len(same) == 1:
         return "pair"
@@ -392,8 +445,11 @@ def _container_response_use(chain: Chain, change: ApiChange) -> bool:
     if not fields:
         return False
     known = _top_level_attributes(change.attributes)
+    subscriptable = bool(getattr(change, "subscriptable", False))
     for field in fields:
         if field.startswith("["):
+            if subscriptable:
+                continue
             return True
         if field.startswith("."):
             first = _first_attribute_name(field)
@@ -405,6 +461,8 @@ def _container_response_use(chain: Chain, change: ApiChange) -> bool:
                 return True
             continue
         if "[" in field:
+            if subscriptable:
+                continue
             return True
     return False
 
@@ -489,14 +547,17 @@ def _surviving_return_class(klass: str, surviving: set[str]) -> str:
     alts = sorted(
         name
         for name in surviving
-        if name == leaf or (name.endswith("." + leaf) and name.rsplit(".", 1)[-1] == leaf)
+        if name == leaf
+        or (name.endswith("." + leaf) and name.rsplit(".", 1)[-1] == leaf)
     )
     if len(alts) == 1:
         return alts[0]
     return klass
 
 
-def _same_named_class_survives(leaf: str, surviving: set[str], *, exclude: str = "") -> bool:
+def _same_named_class_survives(
+    leaf: str, surviving: set[str], *, exclude: str = ""
+) -> bool:
     """True when another public class with this simple name still has members."""
     if not leaf or not leaf[:1].isupper() or not surviving:
         return False
@@ -554,7 +615,11 @@ def _field_used(chain: Chain, name: str) -> bool:
     wanted = name.lower()
     for field in chain.response_fields:
         token = field.strip("[]'\"")
-        if token.lower() == wanted or token.lower().endswith("." + wanted) or wanted in token.lower():
+        if (
+            token.lower() == wanted
+            or token.lower().endswith("." + wanted)
+            or wanted in token.lower()
+        ):
             return True
     return False
 
