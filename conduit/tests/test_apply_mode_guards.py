@@ -63,12 +63,14 @@ def _pack(site: ImpactSite, source: str, **kwargs) -> ContextPack:
     )
 
 
-def test_apply_mode_defaults_to_legacy(monkeypatch):
+def test_apply_mode_defaults_to_loop(monkeypatch):
     monkeypatch.delenv(ENV_APPLY_MODE, raising=False)
-    assert apply_mode() == "legacy"
+    assert apply_mode() == "loop"
     monkeypatch.setenv(ENV_APPLY_MODE, "")
-    assert apply_mode() == "legacy"
+    assert apply_mode() == "loop"
     monkeypatch.setenv(ENV_APPLY_MODE, "weird")
+    assert apply_mode() == "loop"
+    monkeypatch.setenv(ENV_APPLY_MODE, "legacy")
     assert apply_mode() == "legacy"
     monkeypatch.setenv(ENV_APPLY_MODE, "LOOP")
     assert apply_mode() == "loop"
@@ -88,7 +90,7 @@ def test_leftover_removed_symbol_legacy_rejects_loop_skips(monkeypatch):
         """
     )
     span = (4, 4)
-    monkeypatch.delenv(ENV_APPLY_MODE, raising=False)
+    monkeypatch.setenv(ENV_APPLY_MODE, "legacy")
     with pytest.raises(PatchError, match="removed name"):
         _reject_leftover_removed_symbol(site, patched, span)
     monkeypatch.setenv(ENV_APPLY_MODE, "loop")
@@ -121,7 +123,7 @@ def test_dropped_exception_legacy_rejects_loop_skips(monkeypatch):
                 return None
         """
     )
-    monkeypatch.delenv(ENV_APPLY_MODE, raising=False)
+    monkeypatch.setenv(ENV_APPLY_MODE, "legacy")
     with pytest.raises(PatchError, match="bare Exception"):
         _reject_dropped_exception_candidate(pack, bare)
     monkeypatch.setenv(ENV_APPLY_MODE, "loop")
@@ -164,7 +166,7 @@ def test_incomplete_return_shape_legacy_rejects_loop_skips(monkeypatch):
             return r.choices[0].text
         """
     )
-    monkeypatch.delenv(ENV_APPLY_MODE, raising=False)
+    monkeypatch.setenv(ENV_APPLY_MODE, "legacy")
     with pytest.raises(PatchError, match=r"choices\[0\]\.message\.content"):
         _reject_incomplete_return_shape(pack, bad, (3, 5))
     monkeypatch.setenv(ENV_APPLY_MODE, "loop")
@@ -204,7 +206,7 @@ def test_missing_await_legacy_rejects_loop_skips(monkeypatch):
         """
     )
     span = (4, 4)
-    monkeypatch.delenv(ENV_APPLY_MODE, raising=False)
+    monkeypatch.setenv(ENV_APPLY_MODE, "legacy")
     with pytest.raises(PatchError, match="missing await"):
         _reject_missing_await(pack, patched, span)
     monkeypatch.setenv(ENV_APPLY_MODE, "loop")
@@ -233,7 +235,7 @@ def test_drop_fresh_literal_kwargs_legacy_rewrites_loop_skips(monkeypatch):
         function_end_line=3,
         release_diff={"return_shape": {"attributes": ["choices"]}, "call_kwargs": []},
     )
-    monkeypatch.delenv(ENV_APPLY_MODE, raising=False)
+    monkeypatch.setenv(ENV_APPLY_MODE, "legacy")
     legacy = _drop_fresh_literal_kwargs(pack, source, (1, 3))
     assert "layout=" not in legacy
     monkeypatch.setenv(ENV_APPLY_MODE, "loop")

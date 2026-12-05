@@ -228,6 +228,7 @@ class ApplyReport:
 
 def apply_sites(sites: list[ImpactSite], config: ApplyConfig) -> ApplyReport:
     from conduit.apply.config import apply_budget_seconds
+    from conduit.apply.mode import apply_mode
     from conduit.impact.run import clear_release_diff_cache
 
     clear_release_diff_cache()
@@ -235,6 +236,10 @@ def apply_sites(sites: list[ImpactSite], config: ApplyConfig) -> ApplyReport:
         budget = apply_budget_seconds()
         if budget is not None:
             config = replace(config, time_limit_seconds=budget)
+    if apply_mode() == "loop":
+        from conduit.apply.loop import run_apply_loop_from_sites
+
+        return run_apply_loop_from_sites(sites, config)
     report = ApplyReport()
     client = config.client
     owns_client = False
