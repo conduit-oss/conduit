@@ -4029,8 +4029,6 @@ def _reject_unknown_sdk_imports(pack: ContextPack, patched: str) -> None:
 def _reject_unknown_new_surface(
     pack: ContextPack, patched: str, span: tuple[int, int], config: ApplyConfig
 ) -> None:
-    if config.recheck_impact:
-        return
     findings = surface_findings(
         pack.full_source,
         patched,
@@ -4042,6 +4040,7 @@ def _reject_unknown_new_surface(
         allow_network=config.allow_network,
         symbol=pack.site.symbol,
         inventory=pack.sdk_inventory,
+        names_only=bool(config.recheck_impact),
     )
     if not findings:
         return
