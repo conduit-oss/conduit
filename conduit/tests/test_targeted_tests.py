@@ -10,14 +10,18 @@ import sys
 import textwrap
 from pathlib import Path
 
+from test_apply import _edit, _impact_payload, _settings
+
+from conduit.apply import testmap as testmap_mod
 from conduit.apply.client import FakeModelClient
 from conduit.apply.engine import ApplyConfig, _targeted_command, apply_sites
+from conduit.apply.feedback import trim_test_feedback
 from conduit.apply.impact_input import sites_from_payload
 from conduit.apply.models import SiteStatus
-from conduit.apply import testmap as testmap_mod
+from conduit.apply.selection import select_iteration_tests, validate_requested_tests
+from conduit.apply.splice import parse_model_edit
 from conduit.apply.testmap import LineHitMap, changed_line_numbers
-from conduit.apply.testrun import Baseline, record_baseline, select_pytest
-from test_apply import _edit, _impact_payload, _settings
+from conduit.apply.testrun import Baseline, record_baseline, select_pytest, select_tests
 
 PYTEST = f"{sys.executable} -m pytest -q -p no:cacheprovider checks"
 
@@ -31,7 +35,13 @@ def _sites(*specs: tuple[str, int, str]):
     payload = _impact_payload(path=specs[0][0], line=specs[0][1])
     payload["impacts"][0]["dependency"] = "acmesdk"
     payload["impacts"][0]["sites"] = [
-        {"path": path, "line": line, "expr": expr, "confidence": "high", "via_wrapper": False}
+        {
+            "path": path,
+            "line": line,
+            "expr": expr,
+            "confidence": "high",
+            "via_wrapper": False,
+        }
         for path, line, expr in specs
     ]
     return sites_from_payload(payload)
@@ -89,7 +99,9 @@ def _acmekit_repo(tmp_path: Path) -> Path:
 
 def test_select_pytest_keeps_multiple_nodes():
     cmd = f"{sys.executable} -m pytest -q checks"
-    narrowed = select_pytest(cmd, ["checks/test_alpha.py::test_alpha", "checks/test_beta.py::"])
+    narrowed = select_pytest(
+        cmd, ["checks/test_alpha.py::test_alpha", "checks/test_beta.py::"]
+    )
     assert narrowed is not None
     assert "test_alpha" in narrowed
     assert "test_beta.py::" in narrowed
@@ -105,7 +117,9 @@ def test_line_hits_tests_for_changes_and_import_fallback(tmp_path: Path):
         },
         collected=True,
     )
-    assert cov.tests_for_changes({"alpha.py": {2}}) == ["checks/test_alpha.py::test_alpha"]
+    assert cov.tests_for_changes({"alpha.py": {2}}) == [
+        "checks/test_alpha.py::test_alpha"
+    ]
     importing = testmap_mod.importing_test_files(root, {"beta"})
     assert any(item.startswith("checks/test_beta.py") for item in importing)
 
@@ -210,3 +224,169 @@ def test_changed_line_numbers_detects_body_edit():
     before = "def run_alpha(client):\n    return client.old_call(1)\n"
     after = "def run_alpha(client):\n    return client.new_call(1)\n"
     assert 2 in changed_line_numbers(before, after)
+
+
+def test_select_tests_narrows_pytest_like_select_pytest():
+    cmd = f"{sys.executable} -m pytest -q checks"
+    targets = ["checks/test_alpha.py::test_alpha", "checks/test_beta.py::"]
+    assert select_tests(cmd, targets) == select_pytest(cmd, targets)
+
+
+def test_select_tests_narrows_common_js_runners():
+    files = ["src/alpha.test.ts", "src/beta.spec.js"]
+    assert (
+        select_tests("npx jest", files) == "npx jest src/alpha.test.ts src/beta.spec.js"
+    )
+    assert (
+        select_tests("vitest run", files)
+        == "vitest run src/alpha.test.ts src/beta.spec.js"
+    )
+    assert (
+        select_tests("mocha --recursive", files)
+        == "mocha --recursive src/alpha.test.ts src/beta.spec.js"
+    )
+    assert (
+        select_tests("npm test", files)
+        == "npm test -- src/alpha.test.ts src/beta.spec.js"
+    )
+    assert (
+        select_tests("npm run test", files)
+        == "npm run test -- src/alpha.test.ts src/beta.spec.js"
+    )
+    assert (
+        select_tests("yarn test", files)
+        == "yarn test -- src/alpha.test.ts src/beta.spec.js"
+    )
+    assert (
+        select_tests("pnpm test", files)
+        == "pnpm test -- src/alpha.test.ts src/beta.spec.js"
+    )
+    assert select_tests("npm test -- --coverage", files) == (
+        "npm test -- --coverage src/alpha.test.ts src/beta.spec.js"
+    )
+    assert select_tests("make test", files) is None
+    assert select_tests("npx jest", []) is None
+
+
+def _acmekit_js_repo(tmp_path: Path) -> Path:
+    root = tmp_path / "acmekit-js"
+    _write(
+        root / "src" / "alpha.ts",
+        """\
+        export function runAlpha(n: number): number {
+          return n;
+        }
+        """,
+    )
+    _write(
+        root / "src" / "beta.ts",
+        """\
+        export function runBeta(n: number): number {
+          return n;
+        }
+        """,
+    )
+    _write(
+        root / "src" / "alpha.test.ts",
+        """\
+        import { runAlpha } from './alpha';
+
+        test('alpha', () => {
+          expect(runAlpha(1)).toBe(1);
+        });
+        """,
+    )
+    _write(
+        root / "src" / "beta.spec.ts",
+        """\
+        import { runBeta } from './beta';
+
+        test('beta', () => {
+          expect(runBeta(2)).toBe(2);
+        });
+        """,
+    )
+    return root
+
+
+def test_importing_js_test_files_maps_changed_modules(tmp_path: Path):
+    root = _acmekit_js_repo(tmp_path)
+    modules = testmap_mod.module_names_for_js_paths({"src/alpha.ts"})
+    found = testmap_mod.importing_js_test_files(root, modules)
+    assert found == ["src/alpha.test.ts"]
+    assert "src/beta.spec.ts" not in found
+
+
+def test_select_iteration_tests_js_without_line_map(tmp_path: Path):
+    root = _acmekit_js_repo(tmp_path)
+    selection = select_iteration_tests(
+        "npm test",
+        root,
+        changed_lines={"src/alpha.ts": set()},
+        changed_paths={"src/alpha.ts"},
+    )
+    assert selection.command is not None
+    assert "src/alpha.test.ts" in selection.command
+    assert "src/beta.spec.ts" not in selection.command
+    assert selection.scope == "targeted"
+
+
+def test_validate_requested_tests_ignores_unknown(tmp_path: Path):
+    root = _acmekit_repo(tmp_path)
+    kept = validate_requested_tests(
+        root,
+        [
+            "checks/test_alpha.py::test_alpha",
+            "checks/test_alpha.py",
+            "missing/test_nope.py::test_x",
+            "not_a_test.py",
+        ],
+        known_nodes={
+            "checks/test_alpha.py::test_alpha",
+            "checks/test_beta.py::test_beta",
+        },
+    )
+    assert kept == ["checks/test_alpha.py::test_alpha", "checks/test_alpha.py"]
+
+
+def test_select_iteration_tests_merges_model_requested(tmp_path: Path):
+    root = _acmekit_repo(tmp_path)
+    hits = LineHitMap(
+        lines={"alpha.py": {2: {"checks/test_alpha.py::test_alpha"}}},
+        collected=True,
+    )
+    selection = select_iteration_tests(
+        PYTEST,
+        root,
+        changed_lines={"alpha.py": {2}},
+        line_hits=hits,
+        requested=["checks/test_beta.py::test_beta", "ghost.py::nope"],
+        known_nodes={
+            "checks/test_alpha.py::test_alpha",
+            "checks/test_beta.py::test_beta",
+        },
+    )
+    assert selection.command is not None
+    assert "test_alpha" in selection.command
+    assert "test_beta" in selection.command
+    assert selection.requested == ["checks/test_beta.py::test_beta"]
+    note = selection.feedback_note()
+    assert "Tests run (targeted):" in note
+    assert "model-requested" in note
+
+
+def test_parse_model_edit_keeps_optional_tests_field():
+    edit = parse_model_edit(
+        '{"function_source": "def run():\\n    return 1\\n", "new_imports": [],'
+        ' "tests": ["checks/test_alpha.py::test_alpha", "ghost.py::x"]}'
+    )
+    assert edit.tests == ("checks/test_alpha.py::test_alpha", "ghost.py::x")
+
+
+def test_trim_test_feedback_includes_selection_note():
+    text = trim_test_feedback(
+        "FAILURE\ntraceback",
+        selection_note="Tests run (targeted): checks/test_alpha.py::test_alpha\nWhy selected: mapped",
+    )
+    assert text.startswith("Tests run (targeted):")
+    assert "FAILURE" in text
