@@ -18,6 +18,8 @@ from conduit.apply.context import (
     module_imports,
     module_statement,
 )
+from conduit.apply.inventory import build_inventory, format_inventory_line
+from conduit.apply.signatures import format_usage_example_block, usage_examples_for
 
 ENV_TOKEN_LIMIT = "CONDUIT_CONTEXT_TOKEN_LIMIT"
 DEFAULT_TOKEN_LIMIT = 8_000
@@ -83,6 +85,8 @@ class ContextBundle:
     test_command: str
     protected_paths: tuple[str, ...]
     approx_tokens: int
+    sdk_inventory: tuple[str, ...] = ()
+    new_usage_example: str = ""
 
 
 def build_context_bundle(packet: Any, slice_: Any, project: Any) -> ContextBundle:
@@ -93,29 +97,59 @@ def build_context_bundle(packet: Any, slice_: Any, project: Any) -> ContextBundl
     root = project_ctx.root
     assembled = tuple(_assemble_site(root, site) for site in sites_in)
     symbols = _symbols_for(packet_map, assembled, change)
+    package = str(packet_map.get("package") or "")
     old_sigs = introspect_signatures(
         symbols,
         search_path=project_ctx.old_search_path or None,
-        package=str(packet_map.get("package") or ""),
+        package=package,
     )
     new_sigs = introspect_signatures(
         symbols,
         search_path=project_ctx.new_search_path or None,
-        package=str(packet_map.get("package") or ""),
+        package=package,
     )
     test_command = project_ctx.test_command
     protected = _protected_paths(packet_map, project_ctx, root)
+    sdk_inventory = _sdk_inventory_for(
+        package, symbols, assembled, change, project_ctx.new_search_path
+    )
+    new_usage_example = _usage_example_for(symbols, change, project_ctx.new_search_path)
     limit = _token_limit(project_ctx)
     sites = assembled
     tokens = _estimate_tokens(
-        change, guide, sites, old_sigs, new_sigs, test_command, protected
+        change,
+        guide,
+        sites,
+        old_sigs,
+        new_sigs,
+        test_command,
+        protected,
+        sdk_inventory,
+        new_usage_example,
     )
     if limit is not None and tokens > limit:
         sites = _degrade_sites(
-            sites, change, guide, old_sigs, new_sigs, test_command, protected, limit
+            sites,
+            change,
+            guide,
+            old_sigs,
+            new_sigs,
+            test_command,
+            protected,
+            limit,
+            sdk_inventory,
+            new_usage_example,
         )
         tokens = _estimate_tokens(
-            change, guide, sites, old_sigs, new_sigs, test_command, protected
+            change,
+            guide,
+            sites,
+            old_sigs,
+            new_sigs,
+            test_command,
+            protected,
+            sdk_inventory,
+            new_usage_example,
         )
     return ContextBundle(
         change=change,
@@ -126,6 +160,8 @@ def build_context_bundle(packet: Any, slice_: Any, project: Any) -> ContextBundl
         test_command=test_command,
         protected_paths=protected,
         approx_tokens=tokens,
+        sdk_inventory=sdk_inventory,
+        new_usage_example=new_usage_example,
     )
 
 
@@ -746,6 +782,63 @@ def _token_limit(project: ProjectContext) -> int | None:
     return value if value > 0 else None
 
 
+def _sdk_inventory_for(
+    package: str,
+    symbols: Sequence[str],
+    sites: Sequence[BundleSite],
+    change: BundleChange,
+    search_path: Sequence[str | Path],
+) -> tuple[str, ...]:
+    if not package:
+        return ()
+    related = [
+        *symbols,
+        change.old,
+        change.new,
+        change.detail,
+        *[site.expr for site in sites],
+        *[site.symbol for site in sites],
+    ]
+    imports = "\n".join(site.imports for site in sites if site.imports)
+    try:
+        names = build_inventory(
+            package,
+            related=related,
+            file_imports=imports,
+            search_path=search_path or None,
+        )
+    except Exception:  # noqa: BLE001
+        return ()
+    return tuple(names)
+
+
+def _usage_example_for(
+    symbols: Sequence[str],
+    change: BundleChange,
+    search_path: Sequence[str | Path],
+) -> str:
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def add(name: str) -> None:
+        text = (name or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            ordered.append(text)
+
+    add(change.new)
+    for symbol in symbols:
+        add(symbol)
+    add(change.old)
+    if not ordered or not search_path:
+        return ""
+    try:
+        examples = usage_examples_for(Path(search_path[0]), ordered)
+        return format_usage_example_block(examples)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _estimate_tokens(
     change: BundleChange,
     guide: BundleGuide,
@@ -754,6 +847,8 @@ def _estimate_tokens(
     new_signatures: Mapping[str, SignatureInfo],
     test_command: str,
     protected_paths: Sequence[str],
+    sdk_inventory: Sequence[str] = (),
+    new_usage_example: str = "",
 ) -> int:
     chunks: list[str] = [
         change.kind,
@@ -764,6 +859,8 @@ def _estimate_tokens(
         *guide.examples,
         test_command,
         *protected_paths,
+        format_inventory_line(sdk_inventory),
+        new_usage_example,
     ]
     for site in sites:
         chunks.extend(
@@ -798,6 +895,8 @@ def _degrade_sites(
     test_command: str,
     protected_paths: Sequence[str],
     limit: int,
+    sdk_inventory: Sequence[str] = (),
+    new_usage_example: str = "",
 ) -> tuple[BundleSite, ...]:
     current = list(sites)
     distant_indexes = [index for index, site in enumerate(current) if not site.edited]
@@ -825,6 +924,8 @@ def _degrade_sites(
             new_signatures,
             test_command,
             protected_paths,
+            sdk_inventory,
+            new_usage_example,
         )
         if tokens <= limit:
             break

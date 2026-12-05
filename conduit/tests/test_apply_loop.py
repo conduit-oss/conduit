@@ -111,6 +111,8 @@ def _bundle(
     change: BundleChange | None = None,
     old_signatures: dict[str, SignatureInfo] | None = None,
     new_signatures: dict[str, SignatureInfo] | None = None,
+    sdk_inventory: tuple[str, ...] = (),
+    new_usage_example: str = "",
 ) -> ContextBundle:
     impact = site or _site()
     return ContextBundle(
@@ -148,6 +150,8 @@ def _bundle(
         test_command=test_command,
         protected_paths=protected_paths,
         approx_tokens=approx_tokens,
+        sdk_inventory=sdk_inventory,
+        new_usage_example=new_usage_example,
     )
 
 
@@ -278,22 +282,27 @@ def test_loop_rejects_test_file_edits(tmp_path: Path):
     )
 
 
-def test_loop_escalates_missing_api(tmp_path: Path):
+def test_loop_escalates_missing_api_after_edit_checked(tmp_path: Path):
     root = _repo(tmp_path)
     site = _site()
+    give_up = json.dumps(
+        {
+            "needs_human": True,
+            "kind": "missing_api",
+            "reason": "acmesdk has no replacement for old_call",
+        }
+    )
+    wrong = _files_edit("def run(client):\n    return client.old_call(1)\n")
     client = FakeModelClient(
         responses=[
-            json.dumps(
-                {
-                    "needs_human": True,
-                    "kind": "missing_api",
-                    "reason": "acmesdk has no replacement for old_call",
-                }
-            )
+            _plan(),
+            wrong,
+            give_up,
         ]
     )
     bundle = _bundle(
         site=site,
+        test_command="python3 -m pytest -q",
         old_signatures={},
         new_signatures={},
         protected_paths=(),
@@ -303,7 +312,14 @@ def test_loop_escalates_missing_api(tmp_path: Path):
         root=root,
         client=client,
         settings=_settings(),
+        max_iterations=4,
         impact_sites=[site],
+        baseline=Baseline(
+            command="python3 -m pytest -q",
+            exit_code=0,
+            source="junit",
+            outcomes={"tests/test_app.py::test_run": "passed"},
+        ),
     )
     assert report.results[0].status == SiteStatus.NEEDS_HUMAN
     assert (
@@ -448,3 +464,220 @@ def test_loop_observe_feedback_includes_scope(tmp_path: Path):
     assert report.results[0].status == SiteStatus.FIXED_VERIFIED
     assert scopes
     assert any(item.startswith(("full", "targeted")) for item in scopes)
+
+
+def _panel_rename_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
+    old_root = tmp_path / "old-site-packages"
+    new_root = tmp_path / "new-site-packages"
+    old_pkg = old_root / "acmesdk"
+    new_pkg = new_root / "acmesdk"
+    old_pkg.mkdir(parents=True)
+    new_pkg.mkdir(parents=True)
+    (old_pkg / "__init__.py").write_text(
+        textwrap.dedent(
+            """\
+            class Panel:
+                def render(self) -> str:
+                    return "panel"
+            """
+        ),
+        encoding="utf-8",
+    )
+    (new_pkg / "__init__.py").write_text(
+        textwrap.dedent(
+            '''\
+            class Card:
+                """Surface content in a card.
+
+                Examples:
+                    >>> card = Card()
+                    >>> card.render()
+                    'card'
+                """
+
+                def render(self) -> str:
+                    return "card"
+
+            __all__ = ["Card"]
+            '''
+        ),
+        encoding="utf-8",
+    )
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "app.py").write_text(
+        textwrap.dedent(
+            """\
+            from acmesdk import Panel
+
+            def run():
+                return Panel().render()
+            """
+        ),
+        encoding="utf-8",
+    )
+    (root / "tests").mkdir()
+    (root / "tests" / "test_app.py").write_text(
+        textwrap.dedent(
+            """\
+            import app
+
+            def test_run():
+                assert app.run() == "card"
+            """
+        ),
+        encoding="utf-8",
+    )
+    return root, old_root, new_root
+
+
+def test_loop_prompt_includes_new_export_and_usage_example(tmp_path: Path):
+    root, old_root, new_root = _panel_rename_fixture(tmp_path)
+    site = _site(
+        path="app.py",
+        line=4,
+        expr="Panel",
+        dependency="acmesdk",
+        change="acmesdk.Panel renamed to acmesdk.Card",
+        kind="renamed",
+        symbol="acmesdk.Panel",
+        old_signature="Panel",
+        new_signature="Card",
+    )
+    prompts: list[str] = []
+
+    def capture(turns, model=None):
+        prompts.append("\n".join(turn.content for turn in turns))
+        return json.dumps(
+            {
+                "needs_human": True,
+                "kind": "missing_api",
+                "reason": "Panel removed with no replacement API",
+            }
+        )
+
+    client = FakeModelClient(responses=[capture] * 8)
+    bundle = build_context_bundle(
+        {
+            "package": "acmesdk",
+            "from_version": "1.0",
+            "to_version": "2.0",
+            "notes": "Panel became Card",
+            "rules": [
+                {
+                    "type": "AST_CALL_REWRITE",
+                    "old_callee": "acmesdk.Panel",
+                    "new_callee": "acmesdk.Card",
+                }
+            ],
+        },
+        {
+            "sites": [
+                {
+                    "path": "app.py",
+                    "line": 4,
+                    "expr": "Panel",
+                    "symbol": "acmesdk.Panel",
+                    "edited": True,
+                }
+            ]
+        },
+        ProjectContext(
+            root=root,
+            test_command="python3 -m pytest -q",
+            old_search_path=(old_root,),
+            new_search_path=(new_root,),
+        ),
+    )
+    assert "acmesdk.Card" in bundle.sdk_inventory or "Card" in " ".join(
+        bundle.sdk_inventory
+    )
+    assert "target_sdk_usage_example" in bundle.new_usage_example
+    assert "Card()" in bundle.new_usage_example
+    report = run_apply_loop(
+        bundle,
+        root=root,
+        client=client,
+        settings=_settings(),
+        max_iterations=2,
+        impact_sites=[site],
+    )
+    assert report.results[0].status == SiteStatus.NEEDS_HUMAN
+    joined = "\n".join(prompts)
+    assert "Card" in joined
+    assert "target_sdk_usage_example" in joined or "card.render()" in joined
+
+
+def test_loop_ignores_first_step_give_up_then_fixes(tmp_path: Path):
+    root = _repo(tmp_path)
+    site = _site()
+    give_up = json.dumps(
+        {
+            "needs_human": True,
+            "kind": "missing_api",
+            "reason": "Panel removed with no replacement API",
+        }
+    )
+    client = FakeModelClient(
+        responses=[
+            give_up,
+            _plan(),
+            _files_edit(_fixed_app()),
+        ]
+    )
+    bundle = _bundle(
+        site=site,
+        guide="rename old_call to new_call",
+        test_command="python3 -m pytest -q",
+        approx_tokens=100,
+        sdk_inventory=("acmesdk.Client.new_call",),
+    )
+    report = run_apply_loop(
+        bundle,
+        root=root,
+        client=client,
+        settings=_settings(),
+        max_iterations=4,
+        impact_sites=[site],
+        write=True,
+    )
+    assert report.results[0].status == SiteStatus.FIXED_VERIFIED
+    assert "new_call" in (root / "app.py").read_text(encoding="utf-8")
+    assert any(
+        "exports are listed" in call["turns"][-1].content
+        for call in client.calls
+        if call["turns"]
+    )
+
+
+def test_loop_always_give_up_reaches_cap(tmp_path: Path):
+    root = _repo(tmp_path)
+    site = _site()
+    give_up = json.dumps(
+        {
+            "needs_human": True,
+            "kind": "missing_api",
+            "reason": "acmesdk.Panel removed with no replacement API",
+        }
+    )
+    client = FakeModelClient(responses=[give_up] * 10)
+    bundle = _bundle(
+        site=site,
+        old_signatures={},
+        new_signatures={},
+        protected_paths=(),
+        sdk_inventory=("acmesdk.Card",),
+    )
+    report = run_apply_loop(
+        bundle,
+        root=root,
+        client=client,
+        settings=_settings(),
+        max_iterations=3,
+        impact_sites=[site],
+    )
+    assert report.results[0].status == SiteStatus.NEEDS_HUMAN
+    assert report.results[0].attempts == 3
+    assert "max iterations" in (report.results[0].error or "").lower() or (
+        report.results[0].error or ""
+    )
