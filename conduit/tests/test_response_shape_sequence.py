@@ -262,8 +262,13 @@ def test_reexported_sequence_base_among_mixins_is_list(tmp_path: Path):
     )
     old_kinds = _class_kinds(_index_tree(old))
     assert old_kinds.get("acmekit.responses.Gens") == "list"
-    assert _return_kinds(_index_tree(old)).get("acmekit.client.Client.generate") == "list"
-    assert _return_kinds(_index_tree(new)).get("acmekit.client.Client.generate") == "object"
+    assert (
+        _return_kinds(_index_tree(old)).get("acmekit.client.Client.generate") == "list"
+    )
+    assert (
+        _return_kinds(_index_tree(new)).get("acmekit.client.Client.generate")
+        == "object"
+    )
     assert any(
         item.kind == "response_shape" and item.symbol.endswith("Client.generate")
         for item in diff_wheels(old, new)
@@ -407,6 +412,181 @@ def test_dict_to_model_still_emits_response_shape(tmp_path: Path):
         item.kind == "response_shape" and item.symbol.endswith("Client.get")
         for item in changes
     ), changes
+
+
+def test_getitem_return_type_does_not_emit_response_shape(tmp_path: Path):
+    old = tmp_path / "old"
+    new = tmp_path / "new"
+    _write_pkg(
+        old,
+        {
+            "acmesdk/__init__.py": """
+            class Client:
+                def get(self):
+                    return {"name": "x"}
+            """,
+        },
+    )
+    _write_pkg(
+        new,
+        {
+            "acmesdk/__init__.py": """
+            class Obj:
+                def __init__(self, name):
+                    self.name = name
+
+                def __getitem__(self, key):
+                    return getattr(self, key)
+
+            class Client:
+                def get(self):
+                    return Obj("x")
+            """,
+        },
+    )
+    changes = diff_wheels(old, new)
+    assert not any(
+        item.kind == "response_shape" and item.symbol.endswith("Client.get")
+        for item in changes
+    ), changes
+
+
+def test_inherited_getitem_return_type_does_not_emit_response_shape(tmp_path: Path):
+    old = tmp_path / "old"
+    new = tmp_path / "new"
+    _write_pkg(
+        old,
+        {
+            "acmesdk/__init__.py": """
+            class Client:
+                def get(self):
+                    return {"name": "x"}
+            """,
+        },
+    )
+    _write_pkg(
+        new,
+        {
+            "acmesdk/__init__.py": """
+            class Base:
+                def __getitem__(self, key):
+                    return getattr(self, key)
+
+            class Obj(Base):
+                def __init__(self, name):
+                    self.name = name
+
+            class Client:
+                def get(self):
+                    return Obj("x")
+            """,
+        },
+    )
+    changes = diff_wheels(old, new)
+    assert not any(
+        item.kind == "response_shape" and item.symbol.endswith("Client.get")
+        for item in changes
+    ), changes
+
+
+def test_subscriptable_obj_consumer_has_zero_impacts(tmp_path: Path):
+    fixtures = tmp_path / "sub-fixtures"
+    wheels = fixtures / "wheels"
+    wheels.mkdir(parents=True)
+    import zipfile
+
+    def _wheel(path: Path, version: str, body: str) -> None:
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(
+                f"acmesdk-{version}.dist-info/METADATA",
+                f"Metadata-Version: 2.1\nName: acmesdk\nVersion: {version}\n",
+            )
+            archive.writestr(
+                f"acmesdk-{version}.dist-info/WHEEL",
+                "Wheel-Version: 1.0\nGenerator: conduit-fixtures\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            )
+            archive.writestr("acmesdk/__init__.py", textwrap.dedent(body).lstrip())
+
+    _wheel(
+        wheels / "acmesdk-1.0-py3-none-any.whl",
+        "1.0",
+        """
+        class Client:
+            def get(self):
+                return {"name": "x"}
+        """,
+    )
+    _wheel(
+        wheels / "acmesdk-2.0-py3-none-any.whl",
+        "2.0",
+        """
+        class Obj:
+            def __init__(self, name):
+                self.name = name
+
+            def __getitem__(self, key):
+                return getattr(self, key)
+
+        class Client:
+            def get(self):
+                return Obj("x")
+        """,
+    )
+    (fixtures / "index.json").write_text(
+        json.dumps(
+            {
+                "packages": {
+                    "acmesdk": {
+                        "from": "1.0",
+                        "to": "2.0",
+                        "wheels": {
+                            "1.0": "wheels/acmesdk-1.0-py3-none-any.whl",
+                            "2.0": "wheels/acmesdk-2.0-py3-none-any.whl",
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "requirements.txt").write_text("acmesdk==1.0\n", encoding="utf-8")
+    (root / "app.py").write_text(
+        textwrap.dedent(
+            """
+            from acmesdk import Client
+
+            def read():
+                r = Client().get()
+                return r["name"], r.name
+            """
+        ).lstrip(),
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(
+        app,
+        [
+            "impact",
+            "--path",
+            str(root),
+            "--dep",
+            "acmesdk",
+            "--from",
+            "1.0",
+            "--to",
+            "2.0",
+            "--fixtures",
+            str(fixtures),
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    payload = json.loads(result.stdout)
+    shaped = [
+        item for item in payload["impacts"] if item.get("kind") == "response_shape"
+    ]
+    assert shaped == [], payload
 
 
 def test_unchanged_return_does_not_emit_response_shape(tmp_path: Path):

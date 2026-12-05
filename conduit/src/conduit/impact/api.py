@@ -74,6 +74,7 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     old_returns = _return_kinds(old_index)
     new_returns = _return_kinds(new_index)
     new_owners = _method_owners(new_index)
+    new_return_classes = _return_classes(new_index)
     new_typed = any(kind in _TYPED_KINDS for kind in _class_kinds(new_index).values())
     # Class moved modules (same simple name + overlapping public members): do not
     # treat unchanged members as removed; retarget real member breaks to the new path.
@@ -95,7 +96,9 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
             if name in new_public:
                 continue
             if name not in new_owners:
-                relocated_hit = _relocated_removal(name, sym, before, after, relocated, aliases)
+                relocated_hit = _relocated_removal(
+                    name, sym, before, after, relocated, aliases
+                )
                 if relocated_hit is not None:
                     changes.extend(relocated_hit)
                     continue
@@ -157,7 +160,9 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
             name,
             old_returns,
             new_returns,
-            other is None and name not in new_owners and name not in relocated
+            other is None
+            and name not in new_owners
+            and name not in relocated
             and _relocated_owner(name, relocated) is None,
             new_typed,
             new_owners=new_owners,
@@ -172,6 +177,13 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
                 if inherited and name not in new_returns:
                     attr_qual = inherited
             fields = _return_type_public_attrs(new_index, attr_qual)
+            if _return_type_is_subscriptable(
+                new_index,
+                attr_qual,
+                new_return_classes,
+                owners=new_owners,
+            ):
+                continue
             changes.append(
                 _alias(
                     ApiChange(
@@ -251,7 +263,9 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
         # Prefer a public re-export over a private defining path for the same symbol.
         display = _prefer_public_display(display, new_aliases)
         # Instance methods collapse onto one access path when re-exported.
-        added_signatures.setdefault(display, format_symbol_signature(sym, display=display))
+        added_signatures.setdefault(
+            display, format_symbol_signature(sym, display=display)
+        )
         added_params.setdefault(display, symbol_param_names(sym))
     before_params = {name: symbol_param_names(sym) for name, sym in before.items()}
     stub_names = {name for name, sym in after.items() if sym.raise_only_stub}
@@ -289,7 +303,9 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
         if not kind:
             continue
         candidate_return_kinds.setdefault(display, kind)
-        fields = candidate_return_attrs.get(name) or _return_type_public_attrs(new_index, name)
+        fields = candidate_return_attrs.get(name) or _return_type_public_attrs(
+            new_index, name
+        )
         if fields:
             candidate_return_attrs.setdefault(display, fields)
             candidate_return_attrs.setdefault(name, fields)
@@ -328,19 +344,29 @@ def _diff_to_cache(diff: _WheelDiff) -> dict:
                 "source": item.source,
                 "service": item.service,
                 "aliases": list(item.aliases),
+                "attributes": list(item.attributes),
+                "subscriptable": bool(item.subscriptable),
             }
             for item in diff
         ],
-        "return_classes": {key: sorted(values) for key, values in diff.return_classes.items()},
+        "return_classes": {
+            key: sorted(values) for key, values in diff.return_classes.items()
+        },
         "methods": dict(diff.methods),
         "surviving": sorted(diff.surviving),
         "added_signatures": dict(diff.added_signatures),
-        "added_params": {key: list(values) for key, values in diff.added_params.items()},
-        "before_params": {key: list(values) for key, values in diff.before_params.items()},
+        "added_params": {
+            key: list(values) for key, values in diff.added_params.items()
+        },
+        "before_params": {
+            key: list(values) for key, values in diff.before_params.items()
+        },
         "stub_hints": {key: list(values) for key, values in diff.stub_hints.items()},
         "old_return_kinds": dict(diff.old_return_kinds),
         "new_return_kinds": dict(diff.new_return_kinds),
-        "return_attrs": {key: list(values) for key, values in diff.return_attrs.items()},
+        "return_attrs": {
+            key: list(values) for key, values in diff.return_attrs.items()
+        },
         "gone_modules": sorted(diff.gone_modules),
         "relocated_classes": dict(diff.relocated_classes),
     }
@@ -365,13 +391,17 @@ def _diff_from_cache(payload: dict) -> _WheelDiff | None:
                 source=str(item.get("source") or ""),
                 service=str(item.get("service") or ""),
                 aliases=tuple(item.get("aliases") or ()),
+                attributes=tuple(item.get("attributes") or ()),
+                subscriptable=bool(item.get("subscriptable")),
             )
         )
     diff = _WheelDiff(changes)
     returns = payload.get("return_classes") or {}
     if isinstance(returns, dict):
         diff.return_classes = {
-            str(key): set(values) for key, values in returns.items() if isinstance(values, list)
+            str(key): set(values)
+            for key, values in returns.items()
+            if isinstance(values, list)
         }
     methods = payload.get("methods") or {}
     if isinstance(methods, dict):
@@ -402,10 +432,14 @@ def _diff_from_cache(payload: dict) -> _WheelDiff | None:
         }
     old_kinds = payload.get("old_return_kinds") or {}
     if isinstance(old_kinds, dict):
-        diff.old_return_kinds = {str(key): str(value) for key, value in old_kinds.items()}
+        diff.old_return_kinds = {
+            str(key): str(value) for key, value in old_kinds.items()
+        }
     new_kinds = payload.get("new_return_kinds") or {}
     if isinstance(new_kinds, dict):
-        diff.new_return_kinds = {str(key): str(value) for key, value in new_kinds.items()}
+        diff.new_return_kinds = {
+            str(key): str(value) for key, value in new_kinds.items()
+        }
     return_attrs = payload.get("return_attrs") or {}
     if isinstance(return_attrs, dict):
         diff.return_attrs = {
@@ -417,7 +451,9 @@ def _diff_from_cache(payload: dict) -> _WheelDiff | None:
         diff.gone_modules = {str(name) for name in gone}
     relocated = payload.get("relocated_classes") or {}
     if isinstance(relocated, dict):
-        diff.relocated_classes = {str(key): str(value) for key, value in relocated.items()}
+        diff.relocated_classes = {
+            str(key): str(value) for key, value in relocated.items()
+        }
     return diff
 
 
@@ -476,7 +512,9 @@ def load_api(
     content_hash: str | None = None,
 ) -> dict[str, Symbol]:
     path = Path(path)
-    cache_key = _api_cache_key(path, include_private=include_private, content_hash=content_hash)
+    cache_key = _api_cache_key(
+        path, include_private=include_private, content_hash=content_hash
+    )
     if cache_key is not None:
         hit = read_json("api", cache_key)
         if isinstance(hit, dict):
@@ -521,7 +559,9 @@ def load_api(
                 if _public(node.name):
                     bucket[qual] = symbol
                 for child in _class_methods(node):
-                    if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) or not _public(child.name):
+                    if not isinstance(
+                        child, (ast.FunctionDef, ast.AsyncFunctionDef)
+                    ) or not _public(child.name):
                         continue
                     method = f"{qual}.{child.name}"
                     copied = _symbol(method, child)
@@ -530,7 +570,11 @@ def load_api(
                         bucket[method] = copied
     _dynamic_members(pool, found, class_nodes, trees)
     _inherit_members(found, pool, class_nodes, trees)
-    _apply_lazy_reexports(found, {**hidden, **pool, **found}, [(module, tree) for module, _package, tree in trees])
+    _apply_lazy_reexports(
+        found,
+        {**hidden, **pool, **found},
+        [(module, tree) for module, _package, tree in trees],
+    )
     _reexport_members(found, {**hidden, **pool, **found}, trees)
     if cache_key is not None and len(found) <= 20_000:
         write_json("api", cache_key, {name: asdict(sym) for name, sym in found.items()})
@@ -582,7 +626,10 @@ def _class_methods(node: ast.ClassDef) -> list[ast.AST]:
 
     def walk(body: list[ast.stmt]) -> None:
         for child in body:
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Assign, ast.AnnAssign)):
+            if isinstance(
+                child,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.Assign, ast.AnnAssign),
+            ):
                 found.append(child)
             elif isinstance(child, ast.If):
                 walk(child.body)
@@ -653,16 +700,30 @@ def _dynamic_members(
                 source = resolve(value.value)
                 source = f"{source}.{value.attr}" if source else ""
             origin = pool.get(source)
-            copied = _clone(method, origin) if origin is not None else Symbol(method, (), (), (), False)
+            copied = (
+                _clone(method, origin)
+                if origin is not None
+                else Symbol(method, (), (), (), False)
+            )
             pool[method] = copied
             if qual in found:
                 found.setdefault(method, copied)
 
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and _callable_name(node) == "setattr" and len(node.args) >= 2:
-                if not isinstance(node.args[1], ast.Constant) or not isinstance(node.args[1].value, str):
+            if (
+                isinstance(node, ast.Call)
+                and _callable_name(node) == "setattr"
+                and len(node.args) >= 2
+            ):
+                if not isinstance(node.args[1], ast.Constant) or not isinstance(
+                    node.args[1].value, str
+                ):
                     continue
-                adopt(resolve(node.args[0]), node.args[1].value, node.args[2] if len(node.args) > 2 else None)
+                adopt(
+                    resolve(node.args[0]),
+                    node.args[1].value,
+                    node.args[2] if len(node.args) > 2 else None,
+                )
             elif isinstance(node, ast.Assign):
                 for target in node.targets:
                     if isinstance(target, ast.Attribute):
@@ -675,7 +736,11 @@ def _dynamic_members(
                     for target in child.targets:
                         if isinstance(target, ast.Name):
                             adopt(qual, target.id, child.value)
-                elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name) and child.value is not None:
+                elif (
+                    isinstance(child, ast.AnnAssign)
+                    and isinstance(child.target, ast.Name)
+                    and child.value is not None
+                ):
                     adopt(qual, child.target.id, child.value)
 
 
@@ -766,7 +831,11 @@ def _reexport_members(
         changed = False
         grouped = _children(pool)
         for module, bound in bindings.items():
-            names = {name: target for name, target in bound.items() if _public(name) and "." not in name}
+            names = {
+                name: target
+                for name, target in bound.items()
+                if _public(name) and "." not in name
+            }
             for source in stars.get(module, ()):
                 listed = exported.get(source) or ()
                 if listed:
@@ -776,7 +845,9 @@ def _reexport_members(
                     available = [
                         name[len(prefix) :]
                         for name in pool
-                        if name.startswith(prefix) and "." not in name[len(prefix) :] and _public(name[len(prefix) :])
+                        if name.startswith(prefix)
+                        and "." not in name[len(prefix) :]
+                        and _public(name[len(prefix) :])
                     ]
                 for name in available:
                     names.setdefault(name, f"{source}.{name}")
@@ -849,7 +920,9 @@ def _apply_lazy_reexports(
                     if qual != target and not qual.startswith(prefix):
                         continue
                     rest = qual[len(target) :] if qual.startswith(prefix) else ""
-                    if rest and any(part.startswith("_") for part in rest.split(".") if part):
+                    if rest and any(
+                        part.startswith("_") for part in rest.split(".") if part
+                    ):
                         continue
                     public = f"{module}.{name}{rest}"
                     if any(part.startswith("_") for part in public.split(".")):
@@ -873,7 +946,9 @@ def _lazy_import_map(tree: ast.AST) -> dict[str, tuple[str, bool]]:
         names: list[str] = []
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
             value = node.value
-            names = [target.id for target in node.targets if isinstance(target, ast.Name)]
+            names = [
+                target.id for target in node.targets if isinstance(target, ast.Name)
+            ]
         elif (
             isinstance(node, ast.AnnAssign)
             and isinstance(node.value, ast.Dict)
@@ -892,7 +967,10 @@ def _lazy_import_map(tree: ast.AST) -> dict[str, tuple[str, bool]]:
         return {}
     used: set[str] = set()
     for node in _module_level(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name != "__getattr__":
+        if (
+            not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            or node.name != "__getattr__"
+        ):
             continue
         for child in ast.walk(node):
             if isinstance(child, ast.Name) and child.id in maps:
@@ -910,12 +988,20 @@ def _parse_lazy_map(node: ast.Dict) -> dict[str, tuple[str, bool]] | None:
         return None
     found: dict[str, tuple[str, bool]] = {}
     for key, value in zip(node.keys, node.values):
-        if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or not key.value:
+        if (
+            not isinstance(key, ast.Constant)
+            or not isinstance(key.value, str)
+            or not key.value
+        ):
             return None
         if not isinstance(value, ast.Tuple) or len(value.elts) != 2:
             return None
         module, flag = value.elts
-        if not isinstance(module, ast.Constant) or not isinstance(module.value, str) or not module.value:
+        if (
+            not isinstance(module, ast.Constant)
+            or not isinstance(module.value, str)
+            or not module.value
+        ):
             return None
         if not isinstance(flag, ast.Constant) or not isinstance(flag.value, bool):
             return None
@@ -1013,7 +1099,8 @@ def _symbol(qualname: str, node: ast.AST) -> Symbol:
             (
                 child
                 for child in node.body
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == "__init__"
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and child.name == "__init__"
             ),
             None,
         )
@@ -1093,7 +1180,9 @@ def stub_raise_message(node: ast.AST) -> str:
     return ""
 
 
-def _stub_hints_on_surface(hints: tuple[str, ...], new_public: set[str]) -> tuple[str, ...]:
+def _stub_hints_on_surface(
+    hints: tuple[str, ...], new_public: set[str]
+) -> tuple[str, ...]:
     """Public surface names (by leaf) that appear in a stub raise message."""
     if not hints or not new_public:
         return ()
@@ -1299,7 +1388,9 @@ def _public_alias_name(qual: str, aliases: dict[str, tuple[str, ...]] | None) ->
     return best
 
 
-def _prefer_public_display(display: str, aliases: dict[str, tuple[str, ...]] | None) -> str:
+def _prefer_public_display(
+    display: str, aliases: dict[str, tuple[str, ...]] | None
+) -> str:
     """Rewrite ``pkg._mod.Name`` / ctor roots to a public alias when one exists."""
     if not aliases or not _path_has_private_segment(display):
         return display
@@ -1347,7 +1438,13 @@ def _format_instance_access(
         # defining class; reuse a same-leaf holder chain when present.
         leaf = owner.rsplit(".", 1)[-1]
         alts = [held for held in holders if held.rsplit(".", 1)[-1] == leaf]
-        alts.sort(key=lambda held: (-_path_prefix_len(owner, held), held.count("."), len(held)))
+        alts.sort(
+            key=lambda held: (
+                -_path_prefix_len(owner, held),
+                held.count("."),
+                len(held),
+            )
+        )
         for held in alts:
             chain = _holder_chain(held, holders)
             if chain:
@@ -1355,7 +1452,11 @@ def _format_instance_access(
     if not chain:
         return f"{_ctor_call(owner, symbols, aliases=aliases)}.{method}"
     root, _attr = chain[0]
-    parts = [_ctor_call(root, symbols, aliases=aliases), *[attr for _holder, attr in chain], method]
+    parts = [
+        _ctor_call(root, symbols, aliases=aliases),
+        *[attr for _holder, attr in chain],
+        method,
+    ]
     return ".".join(parts)
 
 
@@ -1439,7 +1540,9 @@ def _instance_holders(root: Path) -> dict[str, list[tuple[str, str]]]:
         resolve_names = {**bindings, **local_classes}
         for node in _module_level(tree):
             if isinstance(node, ast.ClassDef) and _public(node.name):
-                class_nodes.append((f"{module}.{node.name}", module, node, resolve_names))
+                class_nodes.append(
+                    (f"{module}.{node.name}", module, node, resolve_names)
+                )
 
     class_set = {qual for qual, _module, _node, _names in class_nodes}
 
@@ -1559,7 +1662,9 @@ def _is_property(node: ast.AST) -> bool:
     return False
 
 
-def _params(node: ast.AST | None) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+def _params(
+    node: ast.AST | None,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return (), (), ()
     args = node.args
@@ -1594,7 +1699,13 @@ def _deprecated(node: ast.AST) -> bool:
         if not isinstance(child, ast.Expr) or not isinstance(child.value, ast.Call):
             continue
         func = child.value.func
-        label = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+        label = (
+            func.attr
+            if isinstance(func, ast.Attribute)
+            else func.id
+            if isinstance(func, ast.Name)
+            else ""
+        )
         if label != "warn":
             continue
         blob = ast.dump(child.value)
@@ -1616,7 +1727,9 @@ def _public(name: str) -> bool:
     return bool(name) and not name.startswith("_")
 
 
-def _public_symbols(symbols: dict[str, Symbol], aliases: dict[str, tuple[str, ...]]) -> dict[str, Symbol]:
+def _public_symbols(
+    symbols: dict[str, Symbol], aliases: dict[str, tuple[str, ...]]
+) -> dict[str, Symbol]:
     """Public modules, plus names re-exported from a public module.
 
     SDKs often define a type in a private module and export it from the
@@ -1627,7 +1740,11 @@ def _public_symbols(symbols: dict[str, Symbol], aliases: dict[str, tuple[str, ..
     keep: dict[str, Symbol] = {}
     for name, sym in symbols.items():
         private = any(part.startswith("_") for part in name.split("."))
-        if private and name not in exported and not any(name.startswith(item + ".") for item in exported):
+        if (
+            private
+            and name not in exported
+            and not any(name.startswith(item + ".") for item in exported)
+        ):
             continue
         keep[name] = sym
     return keep
@@ -1657,7 +1774,10 @@ def _skipped(path: Path, root: Path) -> bool:
         parts = path.parts
     if any(part.endswith(".dist-info") or part.endswith(".egg-info") for part in parts):
         return True
-    return any(part in _SKIP_DIRS or part.startswith("_") and part != "__init__.py" for part in parts[:-1])
+    return any(
+        part in _SKIP_DIRS or part.startswith("_") and part != "__init__.py"
+        for part in parts[:-1]
+    )
 
 
 def _alias(change: ApiChange, aliases: dict[str, tuple[str, ...]]) -> ApiChange:
@@ -1675,6 +1795,7 @@ def _alias(change: ApiChange, aliases: dict[str, tuple[str, ...]]) -> ApiChange:
         service=change.service,
         aliases=found,
         attributes=change.attributes,
+        subscriptable=change.subscriptable,
     )
 
 
@@ -1682,7 +1803,9 @@ def _class_quals(mods: dict[str, _Mod]) -> set[str]:
     return {qual for mod in mods.values() for qual in mod.classes}
 
 
-def _class_member_fingerprint(qual: str, symbols: dict[str, Symbol]) -> dict[str, tuple[str, ...]]:
+def _class_member_fingerprint(
+    qual: str, symbols: dict[str, Symbol]
+) -> dict[str, tuple[str, ...]]:
     """Public member name → (params..., kwonly...) for relocation comparison."""
     prefix = qual + "."
     found: dict[str, tuple[str, ...]] = {}
@@ -1915,7 +2038,17 @@ _SEQUENCE_BASES = frozenset(
         "MutableSet",
     }
 )
-_MAPPING_BASES = frozenset({"dict", "Dict", "OrderedDict", "defaultdict", "Mapping", "MutableMapping", "UserDict"})
+_MAPPING_BASES = frozenset(
+    {
+        "dict",
+        "Dict",
+        "OrderedDict",
+        "defaultdict",
+        "Mapping",
+        "MutableMapping",
+        "UserDict",
+    }
+)
 
 
 def _response_shape_changed(
@@ -1980,6 +2113,119 @@ def _response_shape_detail(
     return detail
 
 
+def _return_type_is_subscriptable(
+    mods: dict[str, _Mod],
+    qual: str,
+    return_classes: dict[str, set[str]] | None = None,
+    *,
+    owners: dict[str, str] | None = None,
+) -> bool:
+    if not qual:
+        return False
+    classes = set((return_classes or {}).get(qual, ()))
+    if not classes and owners:
+        defining = owners.get(qual, "")
+        if defining and return_classes:
+            classes = set(return_classes.get(defining, ()))
+    if not classes:
+        for mod in mods.values():
+            node = mod.functions.get(qual)
+            if node is None or not isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                continue
+            if node.returns is not None:
+                dotted = _dotted(mod, node.returns)
+                resolved = _resolve_wheel_class(mods, dotted) if dotted else ""
+                if resolved:
+                    classes.add(resolved)
+                elif dotted:
+                    classes.add(dotted)
+            assigns = _local_assigns(node)
+            for expr in _return_exprs(node):
+                classes |= _constructed_class_names(mod, expr, assigns, mods)
+    for klass in classes:
+        if _class_is_subscriptable(mods, klass):
+            return True
+    return False
+
+
+def _constructed_class_names(
+    mod: _Mod,
+    expr: ast.AST | None,
+    assigns: dict[str, list[ast.AST]],
+    mods: dict[str, _Mod],
+    *,
+    depth: int = 0,
+) -> set[str]:
+    if expr is None or depth > 6:
+        return set()
+    if isinstance(expr, ast.Await):
+        return _constructed_class_names(mod, expr.value, assigns, mods, depth=depth + 1)
+    if isinstance(expr, ast.Call):
+        dotted = _dotted(mod, expr.func)
+        found: set[str] = set()
+        if dotted:
+            resolved = _resolve_wheel_class(mods, dotted) or dotted
+            if _find_class(mods, resolved) is not None:
+                found.add(resolved)
+        if isinstance(expr.func, ast.Name) and expr.func.id in assigns:
+            for bound in assigns[expr.func.id]:
+                found |= _constructed_class_names(
+                    mod, bound, assigns, mods, depth=depth + 1
+                )
+        return found
+    if isinstance(expr, ast.Name) and expr.id in assigns:
+        found = set()
+        for bound in assigns[expr.id]:
+            found |= _constructed_class_names(
+                mod, bound, assigns, mods, depth=depth + 1
+            )
+        return found
+    if isinstance(expr, (ast.Attribute, ast.Name)):
+        dotted = _dotted(mod, expr)
+        if dotted:
+            resolved = _resolve_wheel_class(mods, dotted) or dotted
+            if _find_class(mods, resolved) is not None:
+                return {resolved}
+    return set()
+
+
+def _class_is_subscriptable(mods: dict[str, _Mod], qual: str) -> bool:
+    if not qual:
+        return False
+    bases = _class_base_map(mods)
+    resolved = _resolve_wheel_class(mods, qual) or qual
+    queue = [resolved]
+    seen: set[str] = set()
+    while queue:
+        current = queue.pop(0)
+        if not current or current in seen:
+            continue
+        seen.add(current)
+        if current.split(".")[-1] in _MAPPING_BASES:
+            return True
+        for mod in mods.values():
+            if f"{current}.__getitem__" in mod.functions:
+                return True
+            node = mod.classes.get(current)
+            if node is None:
+                continue
+            for child in node.body:
+                if (
+                    isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and child.name == "__getitem__"
+                ):
+                    return True
+        for base in bases.get(current, ()):
+            if not base:
+                continue
+            if base.split(".")[-1] in _MAPPING_BASES:
+                return True
+            queue.append(_resolve_wheel_class(mods, base) or base)
+    return False
+
+
 def _return_type_public_attrs(mods: dict[str, _Mod], qual: str) -> tuple[str, ...]:
     """Public attribute names of the value ``qual`` returns.
 
@@ -1992,7 +2238,9 @@ def _return_type_public_attrs(mods: dict[str, _Mod], qual: str) -> tuple[str, ..
         return ()
     for mod in mods.values():
         node = mod.functions.get(qual)
-        if node is None or not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if node is None or not isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
             continue
         found = _attrs_from_returns(mod, node, mods)
         if found:
@@ -2044,7 +2292,9 @@ def _attrs_from_expr(
             return dynamic
         dotted = _dotted(mod, expr.func)
         top = list(_class_public_attrs(mods, dotted))
-        nested = _sequence_element_paths(mod, expr, assigns, mods, class_qual=dotted, depth=depth)
+        nested = _sequence_element_paths(
+            mod, expr, assigns, mods, class_qual=dotted, depth=depth
+        )
         return _unique_attrs(top + nested)
     if isinstance(expr, ast.Name) and expr.id in assigns:
         found: list[str] = []
@@ -2074,7 +2324,11 @@ def _dynamic_object_attr_names(node: ast.Call) -> list[str]:
     if _call_name_is(node.func, "type"):
         return _type_build_attr_names(node)
     if _call_name_is(node.func, "SimpleNamespace"):
-        return [kw.arg for kw in node.keywords if isinstance(kw.arg, str) and _public(kw.arg)]
+        return [
+            kw.arg
+            for kw in node.keywords
+            if isinstance(kw.arg, str) and _public(kw.arg)
+        ]
     return []
 
 
@@ -2086,7 +2340,11 @@ def _type_build_attr_names(node: ast.Call) -> list[str]:
         return []
     out: list[str] = []
     for key, value in zip(namespace.keys, namespace.values):
-        if not (isinstance(key, ast.Constant) and isinstance(key.value, str) and _public(key.value)):
+        if not (
+            isinstance(key, ast.Constant)
+            and isinstance(key.value, str)
+            and _public(key.value)
+        ):
             continue
         name = key.value
         out.append(name)
@@ -2140,7 +2398,11 @@ def _type_build_nested_only(node: ast.Call) -> list[str]:
         return []
     out: list[str] = []
     for key, value in zip(namespace.keys, namespace.values):
-        if not (isinstance(key, ast.Constant) and isinstance(key.value, str) and _public(key.value)):
+        if not (
+            isinstance(key, ast.Constant)
+            and isinstance(key.value, str)
+            and _public(key.value)
+        ):
             continue
         name = key.value
         nested = _namespace_value_paths(value)
@@ -2177,7 +2439,9 @@ def _sequence_element_paths(
         value = bound.get(param)
         if value is None:
             continue
-        for element_path in _sequence_element_attr_paths(mod, value, assigns, mods, depth=depth + 1):
+        for element_path in _sequence_element_attr_paths(
+            mod, value, assigns, mods, depth=depth + 1
+        ):
             paths.append(f"{attr}[0].{element_path}" if element_path else f"{attr}[0]")
     return paths
 
@@ -2195,7 +2459,9 @@ def _sequence_element_attr_paths(
     if isinstance(value, ast.Name) and value.id in assigns:
         found: list[str] = []
         for expr in assigns[value.id]:
-            found.extend(_sequence_element_attr_paths(mod, expr, assigns, mods, depth=depth + 1))
+            found.extend(
+                _sequence_element_attr_paths(mod, expr, assigns, mods, depth=depth + 1)
+            )
         return _unique_attrs(found)
     if isinstance(value, (ast.List, ast.Tuple)):
         found: list[str] = []
@@ -2221,7 +2487,9 @@ def _object_field_paths(
     if isinstance(expr, ast.Name) and expr.id in assigns:
         found: list[str] = []
         for value in assigns[expr.id]:
-            found.extend(_object_field_paths(mod, value, assigns, mods, depth=depth + 1))
+            found.extend(
+                _object_field_paths(mod, value, assigns, mods, depth=depth + 1)
+            )
         return _unique_attrs(found)
     if isinstance(expr, ast.Call):
         dynamic = _object_field_paths_from_expr(expr, depth=depth)
@@ -2238,8 +2506,16 @@ def _object_field_paths(
             if not _public(attr):
                 continue
             child = bound.get(param)
-            nested = _object_field_paths(mod, child, assigns, mods, depth=depth + 1) if child is not None else []
-            if nested and child is not None and _looks_like_object(child, assigns, mods, mod):
+            nested = (
+                _object_field_paths(mod, child, assigns, mods, depth=depth + 1)
+                if child is not None
+                else []
+            )
+            if (
+                nested
+                and child is not None
+                and _looks_like_object(child, assigns, mods, mod)
+            ):
                 for item in nested:
                     paths.append(f"{attr}.{item}")
             else:
@@ -2263,16 +2539,23 @@ def _looks_like_object(
         dotted = _dotted(mod, expr.func)
         return bool(dotted and _class_init(mods, dotted) is not None)
     if isinstance(expr, ast.Name) and expr.id in assigns:
-        return any(_looks_like_object(value, assigns, mods, mod) for value in assigns[expr.id])
+        return any(
+            _looks_like_object(value, assigns, mods, mod) for value in assigns[expr.id]
+        )
     return False
 
 
-def _class_init(mods: dict[str, _Mod], dotted: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+def _class_init(
+    mods: dict[str, _Mod], dotted: str
+) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
     node = _find_class(mods, dotted)
     if node is None:
         return None
     for child in node.body:
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == "__init__":
+        if (
+            isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and child.name == "__init__"
+        ):
             return child
     return None
 
@@ -2308,7 +2591,9 @@ def _init_self_fields(init: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str,
     return fields
 
 
-def _bind_init_values(init: ast.FunctionDef | ast.AsyncFunctionDef, call: ast.Call) -> dict[str, ast.AST]:
+def _bind_init_values(
+    init: ast.FunctionDef | ast.AsyncFunctionDef, call: ast.Call
+) -> dict[str, ast.AST]:
     """Map ``__init__`` parameter names to the values passed at ``call``."""
     positional = [arg.arg for arg in init.args.args if arg.arg != "self"]
     bound: dict[str, ast.AST] = {}
@@ -2425,14 +2710,18 @@ def _index_tree(root: Path) -> dict[str, _Mod]:
     return mods
 
 
-def _bind_imports(module: str, package: str, tree: ast.AST) -> tuple[dict[str, str], tuple[str, ...]]:
+def _bind_imports(
+    module: str, package: str, tree: ast.AST
+) -> tuple[dict[str, str], tuple[str, ...]]:
     bindings: dict[str, str] = {}
     stars: list[str] = []
     for node in _module_level(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 local = alias.asname or alias.name.split(".")[0]
-                bindings[local] = alias.name if alias.asname else alias.name.split(".")[0]
+                bindings[local] = (
+                    alias.name if alias.asname else alias.name.split(".")[0]
+                )
             continue
         if not isinstance(node, ast.ImportFrom):
             continue
@@ -2529,9 +2818,7 @@ def _module_values(mods: dict[str, _Mod]) -> set[str]:
             targets: list[ast.AST] = []
             if isinstance(node, ast.Assign):
                 targets = list(node.targets)
-            elif isinstance(node, ast.AnnAssign):
-                targets = [node.target]
-            elif isinstance(node, ast.AugAssign):
+            elif isinstance(node, ast.AnnAssign) or isinstance(node, ast.AugAssign):
                 targets = [node.target]
             for target in targets:
                 if not isinstance(target, ast.Name):
@@ -2564,9 +2851,7 @@ def _assigned_value_locals(mods: dict[str, _Mod]) -> dict[str, set[str]]:
             targets: list[ast.AST] = []
             if isinstance(node, ast.Assign):
                 targets = list(node.targets)
-            elif isinstance(node, ast.AnnAssign):
-                targets = [node.target]
-            elif isinstance(node, ast.AugAssign):
+            elif isinstance(node, ast.AnnAssign) or isinstance(node, ast.AugAssign):
                 targets = [node.target]
             for target in targets:
                 if not isinstance(target, ast.Name):
@@ -2631,7 +2916,9 @@ def _under_gone_module(symbol: str, gone_modules: set[str]) -> bool:
     return False
 
 
-def _public_suffix_index(new_public: set[str]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+def _public_suffix_index(
+    new_public: set[str],
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     """Relative-suffix and leaf indexes over ``new_public`` for gone-module moves."""
     by_relative: dict[str, list[str]] = {}
     by_leaf: dict[str, list[str]] = {}
@@ -2875,7 +3162,9 @@ def _is_exception_type(qual: str, bases: dict[str, tuple[str, ...]]) -> bool:
     return False
 
 
-def _exception_base_leaves(qual: str, bases: dict[str, tuple[str, ...]]) -> frozenset[str]:
+def _exception_base_leaves(
+    qual: str, bases: dict[str, tuple[str, ...]]
+) -> frozenset[str]:
     """Simple names of every base reachable from ``qual`` (including builtins)."""
     found: set[str] = set()
     queue = list(bases.get(qual, ()))
@@ -2980,7 +3269,10 @@ def _exported_names(tree: ast.AST) -> tuple[str, ...]:
     for node in _module_level(tree):
         if not isinstance(node, ast.Assign):
             continue
-        if not any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets):
+        if not any(
+            isinstance(target, ast.Name) and target.id == "__all__"
+            for target in node.targets
+        ):
             continue
         if not isinstance(node.value, (ast.List, ast.Tuple)):
             continue
@@ -3016,7 +3308,9 @@ def _abs_module(package: str, level: int, module: str) -> str:
     return ".".join(parts)
 
 
-def _public_aliases(mods: dict[str, _Mod], symbols: set[str]) -> dict[str, tuple[str, ...]]:
+def _public_aliases(
+    mods: dict[str, _Mod], symbols: set[str]
+) -> dict[str, tuple[str, ...]]:
     """Map a defining qualname to public names from package and submodule re-exports."""
     found: dict[str, set[str]] = {}
 
@@ -3056,7 +3350,9 @@ def _public_aliases(mods: dict[str, _Mod], symbols: set[str]) -> dict[str, tuple
             public = f"{module}.{name}"
             if public != target:
                 found.setdefault(target, set()).add(public)
-            if target in mod.classes or any(item.startswith(target + ".") for item in symbols):
+            if target in mod.classes or any(
+                item.startswith(target + ".") for item in symbols
+            ):
                 prefix = target + "."
                 for symbol in symbols:
                     if not symbol.startswith(prefix):
@@ -3076,9 +3372,7 @@ def _return_classes(mods: dict[str, _Mod]) -> dict[str, set[str]]:
     classes = {qual for mod in mods.values() for qual in mod.classes}
     inverse: dict[str, str] = {}
     symbols = {
-        symbol
-        for mod in mods.values()
-        for symbol in (*mod.functions, *mod.classes)
+        symbol for mod in mods.values() for symbol in (*mod.functions, *mod.classes)
     }
     aliases = _public_aliases(mods, symbols)
     for defining, names in aliases.items():
@@ -3178,9 +3472,9 @@ def _annotation_classes(
         slice_node = node.slice
         return _annotation_classes(mod, slice_node, classes, inverse, local)
     if isinstance(node, ast.BinOp):
-        return _annotation_classes(mod, node.left, classes, inverse, local) | _annotation_classes(
-            mod, node.right, classes, inverse, local
-        )
+        return _annotation_classes(
+            mod, node.left, classes, inverse, local
+        ) | _annotation_classes(mod, node.right, classes, inverse, local)
     return set()
 
 
@@ -3200,7 +3494,11 @@ def _class_named(
     if inverse.get(dotted) in classes:
         return inverse[dotted]
     tail = dotted.split(".")[-1]
-    for candidate in (mod.defined.get(tail, ""), mod.bindings.get(tail, ""), local.get(tail, "")):
+    for candidate in (
+        mod.defined.get(tail, ""),
+        mod.bindings.get(tail, ""),
+        local.get(tail, ""),
+    ):
         if candidate in classes:
             return candidate
         if inverse.get(candidate) in classes:
@@ -3222,7 +3520,9 @@ def _expr_classes(
     if expr is None or depth > 8:
         return set(), set()
     if isinstance(expr, ast.Await):
-        return _expr_classes(mod, expr.value, binds, owner, classes, inverse, local, depth + 1)
+        return _expr_classes(
+            mod, expr.value, binds, owner, classes, inverse, local, depth + 1
+        )
     if isinstance(expr, ast.Name):
         if expr.id in {"self", "cls"} and owner in classes:
             return {owner}, set()
@@ -3251,8 +3551,14 @@ def _expr_classes(
             return _expr_classes(
                 mod, default, binds, owner, classes, inverse, local, depth + 1
             )
-        constructed = _class_named(mod, _dotted(mod, expr.func), classes, inverse, local)
-        if not constructed and isinstance(expr.func, ast.Name) and expr.func.id in {"cls", "self"}:
+        constructed = _class_named(
+            mod, _dotted(mod, expr.func), classes, inverse, local
+        )
+        if (
+            not constructed
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id in {"cls", "self"}
+        ):
             constructed = owner if owner in classes else ""
         if constructed:
             return {constructed}, set()
@@ -3288,10 +3594,18 @@ def _called_qual(
     classes: set[str],
     inverse: dict[str, str],
 ) -> str:
-    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in {"self", "cls"}:
+    if (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id in {"self", "cls"}
+    ):
         return f"{owner}.{func.attr}" if owner else ""
     if isinstance(func, ast.Name):
-        return local.get(func.id) or mod.defined.get(func.id) or mod.bindings.get(func.id, "")
+        return (
+            local.get(func.id)
+            or mod.defined.get(func.id)
+            or mod.bindings.get(func.id, "")
+        )
     if isinstance(func, ast.Attribute):
         dotted = _dotted(mod, func)
         receiver = _class_named(mod, _dotted(mod, func.value), classes, inverse, local)
@@ -3551,12 +3865,16 @@ def _return_kinds(mods: dict[str, _Mod]) -> dict[str, str]:
                         inherited = _class_return_kind(target, classes)
                     if not inherited:
                         base_owner, base_method = _owner_method(target)
-                        inherited = _base_method_kind(base_owner, base_method, bases, kinds)
+                        inherited = _base_method_kind(
+                            base_owner, base_method, bases, kinds
+                        )
                     kind = _prefer_kind(kind, inherited)
             owner_method = supers.get(qual)
             if owner_method:
                 owner, method = owner_method
-                kind = _prefer_kind(kind, _base_method_kind(owner, method, bases, kinds))
+                kind = _prefer_kind(
+                    kind, _base_method_kind(owner, method, bases, kinds)
+                )
             if kind != kinds[qual]:
                 kinds[qual] = kind
                 changed = True
@@ -3626,7 +3944,9 @@ def _base_method_kind(
     return ""
 
 
-def _return_hints(mod: _Mod, node: ast.AST, classes: dict[str, str], qual: str) -> set[str]:
+def _return_hints(
+    mod: _Mod, node: ast.AST, classes: dict[str, str], qual: str
+) -> set[str]:
     assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     _expr_kinds.seen = set()
     found: set[str] = set()
@@ -3646,7 +3966,11 @@ def _local_assigns(node: ast.AST) -> dict[str, list[ast.AST]]:
             for target in child.targets:
                 if isinstance(target, ast.Name):
                     found.setdefault(target.id, []).append(child.value)
-        elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name) and child.value is not None:
+        elif (
+            isinstance(child, ast.AnnAssign)
+            and isinstance(child.target, ast.Name)
+            and child.value is not None
+        ):
             found.setdefault(child.target.id, []).append(child.value)
     return found
 
@@ -3664,7 +3988,9 @@ def _walk_function(node: ast.AST):
     stack = list(getattr(node, "body", []) or [])
     while stack:
         child = stack.pop()
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(
+            child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
             continue
         yield child
         stack.extend(list(ast.iter_child_nodes(child)))
@@ -3688,7 +4014,9 @@ def _expr_kinds(
             found |= _expr_kinds(mod, elt, assigns, classes)
         return found
     if isinstance(node, ast.IfExp):
-        return _expr_kinds(mod, node.body, assigns, classes) | _expr_kinds(mod, node.orelse, assigns, classes)
+        return _expr_kinds(mod, node.body, assigns, classes) | _expr_kinds(
+            mod, node.orelse, assigns, classes
+        )
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         # ``X | Y`` union: container when any non-stream member is one.
         return _union_expr_kinds(mod, _union_members(node), assigns, classes)
@@ -3887,7 +4215,11 @@ def _super_method(node: ast.AST) -> str:
     for child in _walk_function(node):
         value = None
         target = None
-        if isinstance(child, ast.Assign) and len(child.targets) == 1 and isinstance(child.targets[0], ast.Name):
+        if (
+            isinstance(child, ast.Assign)
+            and len(child.targets) == 1
+            and isinstance(child.targets[0], ast.Name)
+        ):
             target = child.targets[0].id
             value = child.value
         elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
@@ -3910,7 +4242,11 @@ def _super_attr(expr: ast.AST | None) -> str:
     if not isinstance(expr, ast.Call) or not isinstance(expr.func, ast.Attribute):
         return ""
     receiver = expr.func.value
-    if isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name) and receiver.func.id == "super":
+    if (
+        isinstance(receiver, ast.Call)
+        and isinstance(receiver.func, ast.Name)
+        and receiver.func.id == "super"
+    ):
         return expr.func.attr
     return ""
 
@@ -3983,13 +4319,17 @@ def _classes_of(
     return set()
 
 
-def _slot_classes(mod: _Mod, expr: ast.AST, index: int, owner: str, depth: int) -> set[str]:
+def _slot_classes(
+    mod: _Mod, expr: ast.AST, index: int, owner: str, depth: int
+) -> set[str]:
     """Class of one element of a tuple returned by a call."""
     if depth > 6 or not isinstance(expr, ast.Call):
         return set()
     qual = _called_method(mod, expr.func, owner)
     target = mod.functions.get(qual)
-    if target is None or not isinstance(target, (ast.FunctionDef, ast.AsyncFunctionDef)):
+    if target is None or not isinstance(
+        target, (ast.FunctionDef, ast.AsyncFunctionDef)
+    ):
         return set()
     target_owner, _name = _owner_method(qual)
     binds = _name_binds(target)
@@ -3998,14 +4338,20 @@ def _slot_classes(mod: _Mod, expr: ast.AST, index: int, owner: str, depth: int) 
         inner = item.value if isinstance(item, ast.Await) else item
         if isinstance(inner, (ast.Tuple, ast.List)):
             if index < len(inner.elts):
-                found |= _classes_of(mod, inner.elts[index], binds, target_owner or owner, depth + 1)
+                found |= _classes_of(
+                    mod, inner.elts[index], binds, target_owner or owner, depth + 1
+                )
         elif index == 0:
             found |= _classes_of(mod, inner, binds, target_owner or owner, depth + 1)
     return found
 
 
 def _called_method(mod: _Mod, func: ast.AST, owner: str) -> str:
-    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in {"self", "cls"}:
+    if (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id in {"self", "cls"}
+    ):
         return f"{owner}.{func.attr}"
     if isinstance(func, ast.Name):
         return mod.defined.get(func.id, "")
