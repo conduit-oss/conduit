@@ -1718,3 +1718,170 @@ def test_apply_rejects_invented_call_when_candidates_empty(tmp_path: Path):
     )
     err = (report.results[0].error or "").lower()
     assert "invent" in err or "no known replacement" in err or "widgets" in err, err
+
+
+def test_removed_class_keeps_top_level_export_fallback(tmp_path: Path):
+    """Removed acmesdk.Request with no hint still lists Session / Transport."""
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "new"
+    _write(
+        old_root,
+        "acmesdk/__init__.py",
+        "class Request:\n"
+        "    def send(self):\n"
+        "        return 1\n"
+        "\n"
+        "class Panel:\n"
+        "    def draw(self):\n"
+        "        return 1\n",
+    )
+    _write(
+        new_root,
+        "acmesdk/__init__.py",
+        "class Session:\n"
+        "    def send(self):\n"
+        "        return 1\n"
+        "\n"
+        "class Transport:\n"
+        "    def connect(self):\n"
+        "        return 1\n",
+    )
+    diff = diff_wheels(old_root, new_root)
+    cands = pick_candidates(
+        "acmesdk.Request",
+        diff.added_signatures,
+        added_params=diff.added_params,
+        hint_names=(),
+    )
+    symbols = [row["symbol"] for row in cands]
+    assert "acmesdk.Session" in symbols, symbols
+    assert "acmesdk.Transport" in symbols, symbols
+
+
+def test_sibling_boost_does_not_rank_model_fields_over_async_client(tmp_path: Path):
+    """Sibling renames under Client must not bury AsyncClient under model_* attrs."""
+    import textwrap
+
+    from conduit.apply.context import build_context_pack
+    from conduit.apply.engine import _reject_ungrounded_sdk_names
+    from conduit.apply.impact_input import sites_from_payload
+
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "new"
+    _write(
+        old_root,
+        "acmesdk/__init__.py",
+        "class Completion:\n"
+        "    @classmethod\n"
+        "    def create(cls, prompt):\n"
+        "        return prompt\n"
+        "\n"
+        "class Helper:\n"
+        "    def run(self):\n"
+        "        return 1\n",
+    )
+    _write(
+        new_root,
+        "acmesdk/__init__.py",
+        "class Base:\n"
+        "    model_fields_set = frozenset()\n"
+        "    model_computed_fields = {}\n"
+        "    model_config = {}\n"
+        "    model_extra = None\n"
+        "    model_fields = {}\n"
+        "    def model_dump(self):\n"
+        "        return {}\n"
+        "    def model_validate(self, data):\n"
+        "        return data\n"
+        "\n"
+        "class Client(Base):\n"
+        "    def __init__(self):\n"
+        "        pass\n"
+        "    def messages(self):\n"
+        "        return self\n"
+        "    def create(self, prompt):\n"
+        "        return prompt\n"
+        "\n"
+        "class AsyncClient(Base):\n"
+        "    def __init__(self):\n"
+        "        pass\n"
+        "    async def create(self, prompt):\n"
+        "        return prompt\n",
+    )
+    diff = diff_wheels(old_root, new_root)
+    siblings = ("acmesdk.Client", "acmesdk.Client().messages")
+    cands = pick_candidates(
+        "acmesdk.Completion",
+        diff.added_signatures,
+        added_params=diff.added_params,
+        sibling_destinations=siblings,
+        hint_names=(),
+    )
+    symbols = [row["symbol"] for row in cands]
+    assert "acmesdk.AsyncClient" in symbols, symbols
+    model_idxs = [
+        i for i, name in enumerate(symbols) if "model_" in name.split(".")[-1]
+    ]
+    async_idx = symbols.index("acmesdk.AsyncClient")
+    assert all(i > async_idx for i in model_idxs), symbols
+
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "mod.py").write_text(
+        textwrap.dedent(
+            """\
+            import acmesdk
+
+            def broken():
+                return acmesdk.Completion.create(prompt=\"hi\")
+            """
+        ),
+        encoding="utf-8",
+    )
+    payload = {
+        "dependency": "acmesdk",
+        "impacts": [
+            {
+                "dependency": "acmesdk",
+                "from_version": "1.0",
+                "to_version": "2.0",
+                "change": "acmesdk.Completion removed",
+                "confidence": "high",
+                "source": "wheel",
+                "kind": "removed",
+                "symbol": "acmesdk.Completion",
+                "old": "acmesdk.Completion",
+                "new": "",
+                "candidates": cands,
+                "sites": [
+                    {
+                        "path": "mod.py",
+                        "line": 4,
+                        "expr": "acmesdk.Completion.create",
+                        "confidence": "high",
+                        "via_wrapper": False,
+                    }
+                ],
+            }
+        ],
+        "deprecations": [],
+        "diffed": ["acmesdk"],
+        "notes": [],
+    }
+    sites = sites_from_payload(payload)
+    pack = build_context_pack(root, sites[0])
+    pack.sdk_allowlist = [
+        "acmesdk",
+        "acmesdk.Client",
+        "acmesdk.AsyncClient",
+        "acmesdk.Base",
+    ]
+    rewritten = textwrap.dedent(
+        """\
+        import acmesdk
+
+        def broken():
+            return acmesdk.AsyncClient()
+        """
+    )
+    _reject_ungrounded_sdk_names(pack, rewritten, (4, 4))
