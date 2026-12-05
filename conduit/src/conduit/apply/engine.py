@@ -423,7 +423,9 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 failure = ""
                 break
             for key in blamed:
-                sink = accepted.pop(key)
+                sink = accepted.pop(key, None)
+                if sink is None:
+                    continue
                 site = sink["site"]
                 _rebuild(scratch, originals, accepted, texts_of, site.path)
                 moved = _relocate(scratch, site, texts_of[key])
