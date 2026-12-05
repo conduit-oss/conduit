@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from conduit.apply.api_diff import build_api_diff, format_api_diff
-from conduit.apply.client import FakeModelClient
+from conduit.apply.client import ChatResult, FakeModelClient
 from conduit.apply.config import TokenFactorySettings
 from conduit.apply.context_bundle import (
     BundleChange,
@@ -22,7 +22,10 @@ from conduit.apply.context_bundle import (
 from conduit.apply.engine import ApplyConfig, apply_sites
 from conduit.apply.loop import (
     ENV_LOOP_REASONING,
+    ENV_LOOP_SITE_TOKENS,
+    _charge_tokens,
     loop_reasoning_enabled,
+    loop_site_tokens,
     run_apply_loop,
 )
 from conduit.apply.mode import apply_mode
@@ -916,3 +919,114 @@ def test_loop_reasoning_default_on_and_off(
     )
     assert report2.results[0].status == SiteStatus.FIXED_VERIFIED
     assert client2.calls[0]["enable_thinking"] is False
+
+
+def test_no_test_command_hides_run_tests_and_accepts_unverified(tmp_path: Path):
+    root = _repo(tmp_path)
+    site = _site()
+    prompts: list[str] = []
+
+    def capture(turns, model=None):
+        prompts.append(turns[0].content if turns else "")
+        return _files_edit(_fixed_app())
+
+    client = FakeModelClient(responses=[capture])
+    report = run_apply_loop(
+        _bundle(site=site, test_command=""),
+        root=root,
+        client=client,
+        settings=_settings(),
+        impact_sites=[site],
+        write=True,
+    )
+    assert report.results[0].status == SiteStatus.FIXED_UNVERIFIED
+    assert "new_call" in (root / "app.py").read_text(encoding="utf-8")
+    assert prompts
+    assert '"action":"run_tests"' not in prompts[0]
+    assert "no test command" in prompts[0].lower()
+
+
+def test_step_cap_keeps_guard_passing_candidate(tmp_path: Path):
+    root = _repo(tmp_path)
+    site = _site()
+    almost = "def run(client):\n    return client.almost_new(1)\n"
+    client = FakeModelClient(responses=[_files_edit(almost)] * 4)
+    report = run_apply_loop(
+        _bundle(site=site, test_command="python3 -m pytest -q"),
+        root=root,
+        client=client,
+        settings=_settings(),
+        impact_sites=[site],
+        max_steps=2,
+        write=True,
+    )
+    assert report.results[0].status == SiteStatus.FIXED_NEEDS_REVIEW
+    assert "almost_new" in (root / "app.py").read_text(encoding="utf-8")
+    assert "needs review" in report.results[0].status.value
+
+
+def test_token_cap_without_candidate_needs_human(tmp_path: Path):
+    root = _repo(tmp_path)
+    site = _site()
+    broken = _files_edit("def run(client)\n    return client.new_call(1)\n")
+    client = FakeModelClient(responses=[broken, broken, broken])
+    report = run_apply_loop(
+        _bundle(site=site, test_command="python3 -m pytest -q"),
+        root=root,
+        client=client,
+        settings=_settings(),
+        impact_sites=[site],
+        max_steps=8,
+        token_budget=1,
+    )
+    assert report.results[0].status == SiteStatus.NEEDS_HUMAN
+    assert "token budget" in (report.results[0].error or "").lower()
+
+
+def test_failing_baseline_accepts_edit_with_no_new_failures(tmp_path: Path):
+    root = _repo(tmp_path)
+    (root / "tests" / "test_other.py").write_text(
+        "def test_preexisting():\n    assert False\n",
+        encoding="utf-8",
+    )
+    site = _site()
+    baseline = Baseline(
+        command="python3 -m pytest -q",
+        exit_code=1,
+        source="junit",
+        outcomes={
+            "tests/test_app.py::test_run": "passed",
+            "tests/test_other.py::test_preexisting": "failed",
+        },
+    )
+    client = FakeModelClient(responses=[_files_edit(_fixed_app())])
+    report = run_apply_loop(
+        _bundle(site=site, test_command="python3 -m pytest -q"),
+        root=root,
+        client=client,
+        settings=_settings(),
+        impact_sites=[site],
+        baseline=baseline,
+        write=True,
+    )
+    assert report.results[0].status == SiteStatus.FIXED_VERIFIED
+    assert "new_call" in (root / "app.py").read_text(encoding="utf-8")
+    assert "tests/test_other.py::test_preexisting" in (report.preexisting or [])
+
+
+def test_loop_site_tokens_default_and_thinking_discount(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv(ENV_LOOP_SITE_TOKENS, raising=False)
+    assert loop_site_tokens() == 60_000
+    monkeypatch.setenv(ENV_LOOP_SITE_TOKENS, "12000")
+    assert loop_site_tokens() == 12_000
+    billed = _charge_tokens(
+        ChatResult(
+            content="ok",
+            prompt_tokens=100,
+            completion_tokens=9000,
+            thinking_tokens=8000,
+        )
+    )
+    assert billed == 100 + 9000 - (8000 - 4000)

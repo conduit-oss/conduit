@@ -43,8 +43,11 @@ ENV_LOOP_MAX_STEPS = "CONDUIT_LOOP_MAX_STEPS"
 ENV_LOOP_MAX_ITERATIONS = "CONDUIT_APPLY_LOOP_MAX_ITERATIONS"
 ENV_LOOP_REASONING = "CONDUIT_LOOP_REASONING"
 ENV_LOOP_SITE_SECONDS = "CONDUIT_LOOP_SITE_SECONDS"
+ENV_LOOP_SITE_TOKENS = "CONDUIT_LOOP_SITE_TOKENS"
 DEFAULT_MAX_STEPS = 12
 DEFAULT_SITE_SECONDS = 300.0
+DEFAULT_SITE_TOKENS = 60_000
+THINKING_TOKEN_BUDGET = 4_000
 
 _TEST_NAME = re.compile(r"(?:^|/)(test_[^/]+\.py|[^/]+_test\.py)$")
 _NEEDS_HUMAN_KINDS = frozenset(
@@ -53,6 +56,17 @@ _NEEDS_HUMAN_KINDS = frozenset(
 _READ_MAX_CHARS = 12_000
 _SEARCH_MAX_HITS = 20
 _SEARCH_CONTEXT = 2
+
+
+@dataclass
+class _BestCandidate:
+    files: dict[str, str]
+    last_diff: str
+    failing_count: int
+    has_covering_tests: bool
+    sdk_still_imported: bool
+    test_scope: str
+    guards_passed: bool = True
 
 
 @dataclass
@@ -72,6 +86,8 @@ class _LoopState:
     guards_passed: bool = False
     has_covering_tests: bool = False
     sdk_still_imported: bool = False
+    last_failing_count: int = 0
+    best: _BestCandidate | None = None
 
 
 def loop_reasoning_enabled() -> bool:
@@ -92,6 +108,10 @@ def loop_site_seconds() -> float:
     return value if value > 0 else DEFAULT_SITE_SECONDS
 
 
+def loop_site_tokens() -> int:
+    return _env_int(ENV_LOOP_SITE_TOKENS, DEFAULT_SITE_TOKENS)
+
+
 def loop_max_steps(default: int | None = None) -> int:
     if default is not None:
         return max(1, int(default))
@@ -100,6 +120,13 @@ def loop_max_steps(default: int | None = None) -> int:
     if os.environ.get(ENV_LOOP_MAX_ITERATIONS):
         return _env_int(ENV_LOOP_MAX_ITERATIONS, DEFAULT_MAX_STEPS)
     return DEFAULT_MAX_STEPS
+
+
+def _charge_tokens(result: Any) -> int:
+    total = int(getattr(result, "total_tokens", 0) or 0)
+    thinking = max(0, int(getattr(result, "thinking_tokens", 0) or 0))
+    excess = max(0, thinking - THINKING_TOKEN_BUDGET)
+    return max(0, total - excess)
 
 
 def run_apply_loop(
@@ -125,11 +152,7 @@ def run_apply_loop(
         time_limit_seconds if time_limit_seconds is not None else apply_budget_seconds()
     )
     steps = loop_max_steps(max_steps if max_steps is not None else max_iterations)
-    budget = (
-        token_budget
-        if token_budget is not None
-        else max(1, settings.max_tokens_per_site * max(1, len(bundle.sites) or 1))
-    )
+    budget = token_budget if token_budget is not None else loop_site_tokens()
     sites = impact_sites if impact_sites is not None else _sites_from_bundle(bundle)
     report = ApplyReport()
     if dry_run:
@@ -151,6 +174,8 @@ def run_apply_loop(
     test_cmd = (bundle.test_command or "").strip()
     started = time.monotonic()
     enable_thinking = loop_reasoning_enabled()
+    if baseline is not None and baseline.usable:
+        report.preexisting = sorted(baseline.failing)
 
     with tempfile.TemporaryDirectory(
         prefix="conduit-apply-loop-", dir=str(scratch_temp_parent(root))
@@ -163,41 +188,44 @@ def run_apply_loop(
                 state.originals[rel] = path.read_text(encoding="utf-8")
                 state.current[rel] = state.originals[rel]
 
-        if test_cmd and baseline is not None and baseline.usable and baseline.failing:
-            covering = _covering_tests(
-                baseline, scratch, state.originals, state.current
-            )
-            if covering and covering <= baseline.failing:
-                return _escalate_all(
-                    report,
-                    sites,
-                    state,
-                    "tests already failing before the change",
-                )
-
         feedback = ""
         for step in range(1, steps + 1):
             state.attempts = step
             elapsed = time.monotonic() - started
             if elapsed >= site_limit:
-                return _escalate_all(
+                return _finish_or_escalate(
                     report,
                     sites,
                     state,
-                    state.last_error or "per-site time budget exhausted",
+                    scratch,
+                    root,
+                    write=write,
+                    test_cmd=test_cmd,
+                    reason=_cap_reason(state, "per-site time budget exhausted"),
                 )
             if global_limit and elapsed >= global_limit:
                 report.timed_out = True
                 report.status = "timeout"
-                return _escalate_all(
-                    report, sites, state, state.last_error or "apply budget exhausted"
-                )
-            if state.tokens_used >= budget:
-                return _escalate_all(
+                return _finish_or_escalate(
                     report,
                     sites,
                     state,
-                    state.last_error or "token budget exhausted",
+                    scratch,
+                    root,
+                    write=write,
+                    test_cmd=test_cmd,
+                    reason=_cap_reason(state, "apply budget exhausted"),
+                )
+            if state.tokens_used >= budget:
+                return _finish_or_escalate(
+                    report,
+                    sites,
+                    state,
+                    scratch,
+                    root,
+                    write=write,
+                    test_cmd=test_cmd,
+                    reason=_cap_reason(state, "token budget exhausted"),
                 )
 
             payload, used = _step(
@@ -208,6 +236,7 @@ def run_apply_loop(
                 state,
                 feedback,
                 enable_thinking=enable_thinking,
+                has_tests=bool(test_cmd),
             )
             state.tokens_used += used
             report.tokens_used = state.tokens_used
@@ -223,14 +252,29 @@ def run_apply_loop(
             escalate = _human_signal(payload)
             if escalate:
                 if state.edit_checked_by_tests:
-                    return _escalate_all(report, sites, state, escalate)
-                feedback = _early_giveup_feedback(escalate)
+                    return _finish_or_escalate(
+                        report,
+                        sites,
+                        state,
+                        scratch,
+                        root,
+                        write=write,
+                        test_cmd=test_cmd,
+                        reason=escalate,
+                    )
+                feedback = _early_giveup_feedback(escalate, has_tests=bool(test_cmd))
                 state.last_error = escalate
                 continue
 
             action = _action_name(payload)
             if action in {"run_tests", "test", "tests"}:
-                ok, output, scope = _tool_run_tests(
+                if not test_cmd:
+                    feedback = (
+                        "this project has no test command; propose an edit instead"
+                    )
+                    state.last_error = feedback
+                    continue
+                ok, output, scope, failing_count = _tool_run_tests(
                     scratch,
                     state,
                     bundle,
@@ -243,10 +287,13 @@ def run_apply_loop(
                 state.test_scope = scope
                 report.test_scope = scope
                 state.edit_checked_by_tests = True
+                state.last_failing_count = failing_count
                 changed = any(
                     state.current.get(path) != state.originals.get(path)
                     for path in state.current
                 )
+                if state.guards_passed and changed:
+                    _remember_candidate(state, failing_count=failing_count)
                 if ok and changed and state.guards_passed:
                     covering = _site_has_covering_tests(
                         scratch,
@@ -294,9 +341,12 @@ def run_apply_loop(
                 action not in {"edit", "propose_edit", "files", ""}
                 and "files" not in payload
             ):
-                feedback = (
-                    f"unknown action {action!r}; use edit, run_tests, read, or search"
+                allowed_actions = (
+                    "edit, run_tests, read, or search"
+                    if test_cmd
+                    else "edit, read, or search"
                 )
+                feedback = f"unknown action {action!r}; use {allowed_actions}"
                 state.last_error = feedback
                 continue
 
@@ -307,8 +357,15 @@ def run_apply_loop(
                 feedback = apply_error
                 state.last_error = apply_error
                 if _repeated_failure(state, apply_error):
-                    return _escalate_all(
-                        report, sites, state, f"same failure repeated: {apply_error}"
+                    return _finish_or_escalate(
+                        report,
+                        sites,
+                        state,
+                        scratch,
+                        root,
+                        write=write,
+                        test_cmd=test_cmd,
+                        reason=f"same failure repeated: {apply_error}",
                     )
                 continue
 
@@ -320,8 +377,15 @@ def run_apply_loop(
                 state.last_error = msg
                 feedback = _feedback_blob(state, msg, test_scope="")
                 if _repeated_failure(state, msg):
-                    return _escalate_all(
-                        report, sites, state, f"same failure repeated: {msg}"
+                    return _finish_or_escalate(
+                        report,
+                        sites,
+                        state,
+                        scratch,
+                        root,
+                        write=write,
+                        test_cmd=test_cmd,
+                        reason=f"same failure repeated: {msg}",
                     )
                 continue
 
@@ -333,11 +397,15 @@ def run_apply_loop(
                 state.last_error = guard_error
                 feedback = _feedback_blob(state, guard_error, test_scope="guards")
                 if _repeated_failure(state, guard_error):
-                    return _escalate_all(
+                    return _finish_or_escalate(
                         report,
                         sites,
                         state,
-                        f"same failure repeated: {guard_error}",
+                        scratch,
+                        root,
+                        write=write,
+                        test_cmd=test_cmd,
+                        reason=f"same failure repeated: {guard_error}",
                     )
                 continue
             if rewritten:
@@ -347,6 +415,8 @@ def run_apply_loop(
 
             if not test_cmd:
                 state.has_covering_tests = False
+                state.last_failing_count = 0
+                _remember_candidate(state, failing_count=0)
                 return _finish_success(
                     report,
                     sites,
@@ -358,7 +428,7 @@ def run_apply_loop(
                 )
 
             final = step == steps
-            ok, output, scope = _observe(
+            ok, output, scope, failing_count = _observe(
                 scratch,
                 state,
                 test_cmd=test_cmd,
@@ -370,13 +440,15 @@ def run_apply_loop(
             state.edit_checked_by_tests = True
             state.test_scope = scope
             report.test_scope = scope
+            state.last_failing_count = failing_count
             covering = _site_has_covering_tests(
                 scratch, state, test_cmd=test_cmd, baseline=baseline, sites=sites
             )
             state.has_covering_tests = covering
+            _remember_candidate(state, failing_count=failing_count)
             if ok:
                 if not final:
-                    ok_full, output_full, scope_full = _observe(
+                    ok_full, output_full, scope_full, failing_full = _observe(
                         scratch,
                         state,
                         test_cmd=test_cmd,
@@ -387,6 +459,8 @@ def run_apply_loop(
                     )
                     state.test_scope = scope_full
                     report.test_scope = scope_full
+                    state.last_failing_count = failing_full
+                    _remember_candidate(state, failing_count=failing_full)
                     if ok_full:
                         return _finish_success(
                             report,
@@ -399,6 +473,7 @@ def run_apply_loop(
                         )
                     output = output_full
                     scope = scope_full
+                    failing_count = failing_full
                     ok = False
                 else:
                     return _finish_success(
@@ -415,17 +490,31 @@ def run_apply_loop(
             state.last_error = trimmed
             feedback = _feedback_blob(state, trimmed, test_scope=scope)
             if baseline is not None:
-                report.preexisting = list(baseline.failing & _failing_ids(output))
+                report.preexisting = sorted(
+                    set(report.preexisting or [])
+                    | (baseline.failing & _failing_ids(output))
+                )
             if _repeated_failure(state, trimmed):
-                return _escalate_all(
-                    report, sites, state, f"same failure repeated: {trimmed}"
+                return _finish_or_escalate(
+                    report,
+                    sites,
+                    state,
+                    scratch,
+                    root,
+                    write=write,
+                    test_cmd=test_cmd,
+                    reason=f"same failure repeated: {trimmed}",
                 )
 
-        return _escalate_all(
+        return _finish_or_escalate(
             report,
             sites,
             state,
-            state.last_error or f"max steps ({steps}) exhausted",
+            scratch,
+            root,
+            write=write,
+            test_cmd=test_cmd,
+            reason=_cap_reason(state, f"max steps ({steps}) exhausted"),
         )
 
 
@@ -725,21 +814,37 @@ def _step(
     feedback: str,
     *,
     enable_thinking: bool,
+    has_tests: bool = True,
 ) -> tuple[dict[str, Any], int]:
     sections = ordered_prompt_sections(bundle)
+    actions = [
+        '{"think":"...","action":"edit","files":{"path.py":"<full file>"}}',
+        '{"think":"...","action":"read","path":"relative/path.py"}',
+        '{"think":"...","action":"search","symbol":"Name"}',
+        '{"think":"...","action":"needs_human","kind":"missing_api","reason":"..."}',
+    ]
+    if has_tests:
+        actions.insert(
+            1,
+            '{"think":"...","action":"run_tests","selection":[]}',
+        )
     system = (
         "You migrate Python call sites to a new SDK. Each reply is one step.\n"
         "Respond with JSON only. Always include a think field, then one action.\n"
-        "Actions:\n"
-        '{"think":"...","action":"edit","files":{"path.py":"<full file>"}}\n'
-        '{"think":"...","action":"run_tests","selection":[]}\n'
-        '{"think":"...","action":"read","path":"relative/path.py"}\n'
-        '{"think":"...","action":"search","symbol":"Name"}\n'
-        '{"think":"...","action":"needs_human","kind":"missing_api","reason":"..."}\n'
-        "run_tests with an empty selection runs the full test command; a non-empty "
-        "selection narrows via the targeted-test path. Prefer real new-SDK APIs "
-        "from sdk_api_diff; do not invent local stub classes for removed symbols."
+        "Actions:\n" + "\n".join(actions) + "\n"
     )
+    if has_tests:
+        system += (
+            "run_tests with an empty selection runs the full test command; a non-empty "
+            "selection narrows via the targeted-test path. Prefer real new-SDK APIs "
+            "from sdk_api_diff; do not invent local stub classes for removed symbols."
+        )
+    else:
+        system += (
+            "This project has no test command configured; do not call run_tests. "
+            "Propose an edit that uses the real new-SDK APIs from sdk_api_diff; "
+            "do not invent local stub classes for removed symbols."
+        )
     inventory_line = format_inventory_line(bundle.sdk_inventory)
     if inventory_line:
         system += (
@@ -756,6 +861,7 @@ def _step(
         "old_signatures": _jsonable(bundle.old_signatures),
         "new_signatures": _jsonable(bundle.new_signatures),
         "sites": [_site_brief(site) for site in sites],
+        "has_tests": has_tests,
     }
     if inventory_line:
         user["target_sdk_inventory"] = inventory_line
@@ -772,7 +878,7 @@ def _step(
         temperature=0.2,
         enable_thinking=enable_thinking,
     )
-    return _parse_json_object(result.content), result.total_tokens
+    return _parse_json_object(result.content), _charge_tokens(result)
 
 
 def _action_name(payload: dict[str, Any]) -> str:
@@ -792,11 +898,11 @@ def _action_name(payload: dict[str, Any]) -> str:
     return ""
 
 
-def _early_giveup_feedback(reason: str) -> str:
+def _early_giveup_feedback(reason: str, *, has_tests: bool = True) -> str:
+    next_step = "edit or run_tests first" if has_tests else "propose a real edit first"
     return (
-        f"Previous reply gave up ({reason}). Do not give up yet: propose a real "
-        "edit or run_tests first. The new SDK's exports are listed in "
-        "api_diff / target_sdk_inventory."
+        f"Previous reply gave up ({reason}). Do not give up yet: {next_step}. "
+        "The new SDK's exports are listed in api_diff / target_sdk_inventory."
     )
 
 
@@ -1187,9 +1293,9 @@ def _tool_run_tests(
     baseline: Baseline | None,
     targeted_tests: bool,
     selection: Any,
-) -> tuple[bool, str, str]:
+) -> tuple[bool, str, str, int]:
     if not test_cmd:
-        return False, "no test command configured", "none"
+        return False, "no test command configured", "none", 0
     requested = _selection_list(selection)
     command = test_cmd
     scope = "full"
@@ -1215,18 +1321,23 @@ def _tool_run_tests(
         run = run_tests(command, scratch)
         ok = run.ok
         output = "" if ok else (run.output or "tests failed")
-        return ok, output, scope
+        failing = 0 if ok else max(1, len(run.failing or []))
+        return ok, output, scope, failing
     run = run_tests(command, scratch)
     verdict = judge(run, baseline)
     if scope.startswith("targeted"):
         ok = not verdict.new
         output = "" if ok else focus(run, verdict)
+        failing = len(verdict.new)
     else:
         ok = verdict.passed
         output = "" if ok else focus(run, verdict)
+        failing = len(verdict.new) + len(verdict.missing)
     if not ok and not output:
         output = "tests failed"
-    return ok, output, scope
+    if not ok and failing == 0:
+        failing = 1
+    return ok, output, scope, failing
 
 
 def _selection_list(selection: Any) -> list[str]:
@@ -1313,7 +1424,7 @@ def _observe(
     targeted_tests: bool,
     final: bool,
     sites: list[ImpactSite],
-) -> tuple[bool, str, str]:
+) -> tuple[bool, str, str, int]:
     command = test_cmd
     scope = "full"
     if not final and targeted_tests:
@@ -1330,19 +1441,24 @@ def _observe(
         run = run_tests(command, scratch)
         ok = run.ok
         output = "" if ok else (run.output or "tests failed")
-        return ok, output, scope
+        failing = 0 if ok else max(1, len(run.failing or []))
+        return ok, output, scope, failing
 
     run = run_tests(command, scratch)
     verdict = judge(run, baseline)
     if scope.startswith("targeted"):
         ok = not verdict.new
         output = "" if ok else focus(run, verdict)
+        failing = len(verdict.new)
     else:
         ok = verdict.passed
         output = "" if ok else focus(run, verdict)
+        failing = len(verdict.new) + len(verdict.missing)
     if not ok and not output:
         output = "tests failed"
-    return ok, output, scope
+    if not ok and failing == 0:
+        failing = 1
+    return ok, output, scope, failing
 
 
 def _loop_targeted_command(
@@ -1459,6 +1575,99 @@ def _covering_tests(
     return nodes
 
 
+def _cap_reason(state: _LoopState, cap: str) -> str:
+    prior = (state.last_error or "").strip()
+    if prior and prior != cap:
+        return f"{prior}; {cap}"
+    return cap
+
+
+def _remember_candidate(state: _LoopState, *, failing_count: int) -> None:
+    if not state.guards_passed or not state.sdk_still_imported:
+        return
+    changed = any(
+        state.current.get(path) != state.originals.get(path) for path in state.current
+    )
+    if not changed:
+        return
+    candidate = _BestCandidate(
+        files=dict(state.current),
+        last_diff=state.last_diff,
+        failing_count=max(0, int(failing_count)),
+        has_covering_tests=state.has_covering_tests,
+        sdk_still_imported=state.sdk_still_imported,
+        test_scope=state.test_scope,
+        guards_passed=True,
+    )
+    best = state.best
+    if best is None or candidate.failing_count < best.failing_count:
+        state.best = candidate
+
+
+def _restore_candidate(
+    scratch: Path, state: _LoopState, candidate: _BestCandidate
+) -> None:
+    for rel, text in candidate.files.items():
+        target = scratch / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        state.current[rel] = text
+    state.last_diff = candidate.last_diff
+    state.guards_passed = candidate.guards_passed
+    state.has_covering_tests = candidate.has_covering_tests
+    state.sdk_still_imported = candidate.sdk_still_imported
+    state.test_scope = candidate.test_scope
+    state.last_failing_count = candidate.failing_count
+
+
+def _finish_or_escalate(
+    report: Any,
+    sites: list[ImpactSite],
+    state: _LoopState,
+    scratch: Path,
+    root: Path,
+    *,
+    write: bool,
+    test_cmd: str,
+    reason: str,
+) -> Any:
+    candidate = state.best
+    if candidate is None:
+        return _escalate_all(report, sites, state, reason)
+    _restore_candidate(scratch, state, candidate)
+    if not test_cmd:
+        return _success(
+            report,
+            sites,
+            state,
+            scratch,
+            root,
+            write=write,
+            verified=False,
+        )
+    if candidate.failing_count > 0:
+        return _success(
+            report,
+            sites,
+            state,
+            scratch,
+            root,
+            write=write,
+            verified=False,
+            needs_review=True,
+            review_reason=reason,
+        )
+    return _finish_success(
+        report,
+        sites,
+        state,
+        scratch,
+        root,
+        write=write,
+        verified=candidate.has_covering_tests,
+    )
+
+
 def _finish_success(
     report: Any,
     sites: list[ImpactSite],
@@ -1506,13 +1715,20 @@ def _success(
     *,
     write: bool,
     verified: bool,
+    needs_review: bool = False,
+    review_reason: str = "",
 ) -> Any:
-    status = SiteStatus.FIXED_VERIFIED if verified else SiteStatus.FIXED_UNVERIFIED
-    why = (
-        "loop apply verified by tests"
-        if verified
-        else "loop apply completed without covering tests"
-    )
+    if needs_review:
+        status = SiteStatus.FIXED_NEEDS_REVIEW
+        why = "loop apply kept the best guard-passing edit; tests still fail"
+        if review_reason:
+            why = f"{why} ({review_reason})"
+    elif verified:
+        status = SiteStatus.FIXED_VERIFIED
+        why = "loop apply verified by tests"
+    else:
+        status = SiteStatus.FIXED_UNVERIFIED
+        why = "loop apply completed without covering tests"
     if write:
         for rel, text in state.current.items():
             if text != state.originals.get(rel):
