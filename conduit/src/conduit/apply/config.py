@@ -72,7 +72,7 @@ class TokenFactorySettings:
         enable_thinking: bool | None = None,
         enable_thinking_small: bool | None = None,
     ) -> TokenFactorySettings:
-        key = api_key if api_key is not None else (os.environ.get("OPENAI_API_KEY") or os.environ.get(ENV_API_KEY, ""))
+        key = api_key if api_key is not None else (os.environ.get("CONDUIT_APPLY_API_KEY") or os.environ.get(ENV_API_KEY, ""))
         # Never echo the key; callers must not log it.
         return cls(
             base_url=(base_url or os.environ.get(ENV_BASE_URL) or DEFAULT_BASE_URL).rstrip("/")
