@@ -24,6 +24,18 @@ class ModelEdit:
     #: function that still use a name the change removes. ``old`` is filled in
     #: by ``resolve_line_edits`` so a later rebuild finds the line by its text.
     line_edits: tuple[tuple[int, str, str], ...] = ()
+    tests: tuple[str, ...] = ()
+
+
+def _parse_tests_field(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        item = value.strip()
+        return (item,) if item else ()
+    if isinstance(value, list):
+        return tuple(str(item).strip() for item in value if str(item).strip())
+    raise PatchError("tests must be a list of strings or a string")
 
 
 def parse_model_edit(text: str) -> ModelEdit:
@@ -33,7 +45,9 @@ def parse_model_edit(text: str) -> ModelEdit:
         raise PatchError("model reply is empty")
 
     candidate = raw
-    fenced_json = re.search(r"```(?:json)?\s*\n(.*?)```", raw, re.DOTALL | re.IGNORECASE)
+    fenced_json = re.search(
+        r"```(?:json)?\s*\n(.*?)```", raw, re.DOTALL | re.IGNORECASE
+    )
     if fenced_json:
         candidate = fenced_json.group(1).strip()
     try:
@@ -43,21 +57,36 @@ def parse_model_edit(text: str) -> ModelEdit:
     if isinstance(data, dict) and "function_source" in data:
         imports = data.get("new_imports") or []
         if isinstance(imports, str):
-            import_lines = tuple(line.strip() for line in imports.splitlines() if line.strip())
+            import_lines = tuple(
+                line.strip() for line in imports.splitlines() if line.strip()
+            )
         elif isinstance(imports, list):
-            import_lines = tuple(str(item).strip() for item in imports if str(item).strip())
+            import_lines = tuple(
+                str(item).strip() for item in imports if str(item).strip()
+            )
         else:
             raise PatchError("new_imports must be a list of strings or a string")
         edits: list[tuple[int, str, str]] = []
         for item in data.get("line_edits") or []:
-            if not isinstance(item, dict) or not str(item.get("line", "")).strip().isdigit():
-                raise PatchError('line_edits items must be {"line": N, "new": "<the full new line>"}')
+            if (
+                not isinstance(item, dict)
+                or not str(item.get("line", "")).strip().isdigit()
+            ):
+                raise PatchError(
+                    'line_edits items must be {"line": N, "new": "<the full new line>"}'
+                )
             edits.append((int(str(item["line"]).strip()), "", str(item.get("new", ""))))
+        tests = _parse_tests_field(data.get("tests"))
         return ModelEdit(
-            function_source=str(data["function_source"]), new_imports=import_lines, line_edits=tuple(edits)
+            function_source=str(data["function_source"]),
+            new_imports=import_lines,
+            line_edits=tuple(edits),
+            tests=tests,
         )
 
-    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", raw, re.DOTALL | re.IGNORECASE)
+    blocks = re.findall(
+        r"```(?:python|py)?\s*\n(.*?)```", raw, re.DOTALL | re.IGNORECASE
+    )
     if blocks:
         function_source = blocks[0].strip("\n")
         import_lines: tuple[str, ...] = ()
@@ -112,7 +141,11 @@ def resolve_line_edits(pack: ContextPack, edit: ModelEdit) -> ModelEdit:
     may change, one line for one line."""
     if not edit.line_edits:
         return edit
-    allowed = {item["line"] for item in pack.removed_name_uses if not item.get("in_this_function")}
+    allowed = {
+        item["line"]
+        for item in pack.removed_name_uses
+        if not item.get("in_this_function")
+    }
     lines = pack.full_source.splitlines()
     resolved: list[tuple[int, str, str]] = []
     for line, old, new in edit.line_edits:
@@ -126,22 +159,28 @@ def resolve_line_edits(pack: ContextPack, edit: ModelEdit) -> ModelEdit:
         if "\n" in new.strip("\n") or not new.strip():
             raise PatchError(f"line_edits line {line}: give one full replacement line")
         resolved.append((line, lines[line - 1], new.strip("\n")))
-    return ModelEdit(edit.function_source, edit.new_imports, tuple(resolved))
+    return ModelEdit(
+        edit.function_source, edit.new_imports, tuple(resolved), edit.tests
+    )
 
 
-def _apply_line_edits(lines: list[str], edits: tuple[tuple[int, str, str], ...], skip: tuple[int, int]) -> list[str]:
+def _apply_line_edits(
+    lines: list[str], edits: tuple[tuple[int, str, str], ...], skip: tuple[int, int]
+) -> list[str]:
     """Replace each pinned line (outside ``skip``, 0-based [start, end)), nearest
     its recorded number. A line no longer there was rewritten since: left alone."""
     out = list(lines)
     for line, old, new in edits:
         hits = [
-            index for index, text in enumerate(out)
-            if not skip[0] <= index < skip[1] and text.rstrip("\r\n") == old.rstrip("\r\n")
+            index
+            for index, text in enumerate(out)
+            if not skip[0] <= index < skip[1]
+            and text.rstrip("\r\n") == old.rstrip("\r\n")
         ]
         if not hits:
             continue
         index = min(hits, key=lambda at: abs(at + 1 - line))
-        ending = out[index][len(out[index].rstrip("\r\n")):] or "\n"
+        ending = out[index][len(out[index].rstrip("\r\n")) :] or "\n"
         out[index] = _leading_ws(old) + new.strip() + ending
     return out
 
@@ -154,7 +193,14 @@ def strip_kept_decorators(function_source: str, kept: list[str]) -> str:
         tree = ast.parse(function_source)
     except SyntaxError:
         return function_source
-    node = next((item for item in tree.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+    node = next(
+        (
+            item
+            for item in tree.body
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ),
+        None,
+    )
     if node is None or not node.decorator_list:
         return function_source
     remaining = list(kept)
@@ -180,7 +226,9 @@ def splice_edit_with_span(
     pack: ContextPack, edit: ModelEdit
 ) -> tuple[str, str, tuple[int, int]]:
     """Like ``splice_edit`` plus the rewritten lines' 1-based span in the patch."""
-    new_fn = validate_function_source(edit.function_source, expected_name=pack.function_name)
+    new_fn = validate_function_source(
+        edit.function_source, expected_name=pack.function_name
+    )
     if pack.function_name:
         new_fn = strip_kept_decorators(new_fn, pack.decorators)
     lines = pack.full_source.splitlines(keepends=True)
@@ -286,13 +334,19 @@ def _drop_superseded_from_imports(source: str, new_imports: list[str]) -> str:
         bound_new = bindings.get(stmt.module.split(".", 1)[0])
         if not bound_new or any(alias.name == "*" for alias in stmt.names):
             continue
-        kept = [alias for alias in stmt.names if (alias.asname or alias.name) not in bound_new]
+        kept = [
+            alias
+            for alias in stmt.names
+            if (alias.asname or alias.name) not in bound_new
+        ]
         if len(kept) == len(stmt.names):
             continue
         start = stmt.lineno - 1
         end = stmt.end_lineno or stmt.lineno
         if kept:
-            text = ast.unparse(ast.ImportFrom(module=stmt.module, names=kept, level=stmt.level))
+            text = ast.unparse(
+                ast.ImportFrom(module=stmt.module, names=kept, level=stmt.level)
+            )
             ending = lines[end - 1][len(lines[end - 1].rstrip("\r\n")) :] or "\n"
             indent = lines[start][: stmt.col_offset]
             lines[start:end] = [indent + text + ending]
@@ -408,7 +462,9 @@ def _import_block_end(source: str) -> int:
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             end = getattr(node, "end_lineno", node.lineno) or node.lineno
-        elif isinstance(node, ast.Expr) and isinstance(getattr(node, "value", None), ast.Constant):
+        elif isinstance(node, ast.Expr) and isinstance(
+            getattr(node, "value", None), ast.Constant
+        ):
             continue
         else:
             break

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -51,6 +50,11 @@ def _conduit_analysis_cache(tmp_path_factory: pytest.TempPathFactory) -> None:
         from conduit.analysis_cache import analysis_source_digest
 
         analysis_source_digest.cache_clear()
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     yield
+
+
+@pytest.fixture(autouse=True)
+def _apply_mode_legacy_in_unit_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CONDUIT_APPLY_MODE", "legacy")

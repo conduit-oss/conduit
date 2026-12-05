@@ -20,9 +20,9 @@ from typing import Any
 log = logging.getLogger("conduit.apply.engine")
 
 
+from conduit.apply.change_why import caught, caught_keys, change_why
 from conduit.apply.client import ChatMessage, ModelClient
 from conduit.apply.config import TokenFactorySettings
-from conduit.apply.covered import LineRecord, block_reach, describe, recording, tests_ran
 from conduit.apply.context import (
     ContextError,
     build_context_pack,
@@ -34,6 +34,21 @@ from conduit.apply.context import (
     removed_names,
     span_consumes_call_result,
 )
+from conduit.apply.covered import (
+    LineRecord,
+    block_reach,
+    describe,
+    recording,
+    tests_ran,
+)
+from conduit.apply.dropped import (
+    DROPPED,
+    content_dropped,
+    delete_record_field,
+    import_swap_why,
+    record_field_use_sites,
+    splat_record_field,
+)
 from conduit.apply.feedback import trim_test_feedback
 from conduit.apply.inventory import (
     build_allowlist,
@@ -43,11 +58,20 @@ from conduit.apply.inventory import (
     is_imports_failure,
     unknown_sdk_imports,
 )
-from conduit.apply.nonecheck import NONE_CHECK
+from conduit.apply.mode import apply_mode
 from conduit.apply.models import ContextPack, ImpactSite, SiteResult, SiteStatus
+from conduit.apply.nonecheck import NONE_CHECK
 from conduit.apply.plain import plain_why
+from conduit.apply.producers import repo_producers
 from conduit.apply.prompts import propose_messages, summarize_messages
-from conduit.apply.unused import drop_unused_imports
+from conduit.apply.scratch import _SCRATCH_IGNORE, scratch_temp_parent
+from conduit.apply.selection import IterationTests, select_iteration_tests
+from conduit.apply.signatures import (
+    _modules,
+    literal_value,
+    new_release_wheel,
+    signatures_for,
+)
 from conduit.apply.splice import (
     ModelEdit,
     PatchError,
@@ -57,13 +81,7 @@ from conduit.apply.splice import (
     splice_edit_with_span,
     unified_diff_for,
 )
-from conduit.apply.signatures import _modules, literal_value, new_release_wheel, signatures_for
-from conduit.apply.testmap import (
-    LineHitMap,
-    changed_line_numbers,
-    importing_test_files,
-    module_names_for_paths,
-)
+from conduit.apply.testmap import LineHitMap, changed_line_numbers
 from conduit.apply.testrun import (
     Baseline,
     command_could_not_run,
@@ -73,20 +91,9 @@ from conduit.apply.testrun import (
     isolate_pytest,
     judge,
     run_tests,
-    select_pytest,
 )
-from conduit.apply.change_why import caught, caught_keys, change_why
-from conduit.apply.dropped import (
-    DROPPED,
-    content_dropped,
-    delete_record_field,
-    import_swap_why,
-    record_field_use_sites,
-    splat_record_field,
-)
-from conduit.apply.producers import repo_producers
 from conduit.apply.typecheck import FLOWS, parameter_brief, structured_requirements
-from conduit.apply.scratch import _SCRATCH_IGNORE, scratch_temp_parent
+from conduit.apply.unused import drop_unused_imports
 from conduit.apply.verify import remaining_breaks
 
 # Optional hook: given root + site + patched file text, return True if the site
@@ -187,10 +194,23 @@ class ApplyReport:
     status: str = ""
     #: How the last non-final ``_check`` chose tests: ``full`` or ``targeted``.
     test_scope: str = ""
+    test_targets: list[str] = field(default_factory=list)
+    test_select_why: str = ""
 
     @property
     def preexisting_note(self) -> str:
         return describe_preexisting(self.preexisting or [])
+
+    def selection_note(self) -> str:
+        selection = IterationTests(
+            command="targeted" if self.test_scope == "targeted" else None,
+            targets=list(self.test_targets),
+            reason=self.test_scope[5:-1]
+            if self.test_scope.startswith("full(") and self.test_scope.endswith(")")
+            else (self.test_select_why or self.test_scope or "full"),
+            why=self.test_select_why,
+        )
+        return selection.feedback_note()
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -207,6 +227,10 @@ class ApplyReport:
             data["timed_out"] = True
         if self.test_scope:
             data["test_scope"] = self.test_scope
+        if self.test_targets:
+            data["test_targets"] = list(self.test_targets)
+        if self.test_select_why:
+            data["test_select_why"] = self.test_select_why
         if self.model_calls:
             data["model_calls"] = [dict(item) for item in self.model_calls]
         if self.preexisting is not None:
@@ -227,6 +251,7 @@ class ApplyReport:
 
 def apply_sites(sites: list[ImpactSite], config: ApplyConfig) -> ApplyReport:
     from conduit.apply.config import apply_budget_seconds
+    from conduit.apply.mode import apply_mode
     from conduit.impact.run import clear_release_diff_cache
 
     clear_release_diff_cache()
@@ -234,6 +259,10 @@ def apply_sites(sites: list[ImpactSite], config: ApplyConfig) -> ApplyReport:
         budget = apply_budget_seconds()
         if budget is not None:
             config = replace(config, time_limit_seconds=budget)
+    if apply_mode() == "loop":
+        from conduit.apply.loop import run_apply_loop_from_sites
+
+        return run_apply_loop_from_sites(sites, config)
     report = ApplyReport()
     client = config.client
     owns_client = False
@@ -256,7 +285,7 @@ def apply_sites(sites: list[ImpactSite], config: ApplyConfig) -> ApplyReport:
         started = time.monotonic()
         # Lines that import or construct a removed class go first, so later
         # rechecks resolve calls through the new client instead of the old one.
-        pending = list(sorted(selected, key=lambda item: not _names_removed_class(item)))
+        pending = sorted(selected, key=lambda item: not _names_removed_class(item))
         while pending:
             if _mark_timed_out(config, started, report):
                 for rest in pending:
@@ -270,12 +299,22 @@ def apply_sites(sites: list[ImpactSite], config: ApplyConfig) -> ApplyReport:
                 break
             site = pending.pop(0)
             if id(site) in covered:
-                report.results.append(SiteResult(site=site, status=SiteStatus.SKIPPED, why=covered[id(site)]))
+                report.results.append(
+                    SiteResult(
+                        site=site, status=SiteStatus.SKIPPED, why=covered[id(site)]
+                    )
+                )
                 continue
-            moved = _relocate(config.root, site, texts.get(id(site), "")) if config.write else site
+            moved = (
+                _relocate(config.root, site, texts.get(id(site), ""))
+                if config.write
+                else site
+            )
             if moved is None:
                 why = "line rewritten by an earlier fix in this file"
-                report.results.append(SiteResult(site=site, status=SiteStatus.SKIPPED, why=why))
+                report.results.append(
+                    SiteResult(site=site, status=SiteStatus.SKIPPED, why=why)
+                )
                 continue
             report.results.append(_apply_one(moved, config, client, report))
         _fill_why(report)
@@ -288,7 +327,12 @@ def apply_sites(sites: list[ImpactSite], config: ApplyConfig) -> ApplyReport:
     return report
 
 
-def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelClient, report: ApplyReport) -> None:
+def _apply_batch(
+    selected: list[ImpactSite],
+    config: ApplyConfig,
+    client: ModelClient,
+    report: ApplyReport,
+) -> None:
     """With a test command: rewrite every site (each must pass the static recheck),
     run the tests once, retry only the sites the failures point at, and revert
     the ones that cannot be cleared. A masked or missing attribute read inside
@@ -300,10 +344,14 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
         prefix="conduit-apply-batch-", dir=str(scratch_temp_parent(config.root))
     ) as tmp:
         scratch = Path(tmp) / "tree"
-        shutil.copytree(config.root, scratch, ignore=shutil.ignore_patterns(*_SCRATCH_IGNORE))
+        shutil.copytree(
+            config.root, scratch, ignore=shutil.ignore_patterns(*_SCRATCH_IGNORE)
+        )
         originals: dict[str, str] = {}
         lines = _Lines(paths=[])
-        accepted: dict[int, dict[str, Any]] = {}  # id(site) -> sink, in application order
+        accepted: dict[
+            int, dict[str, Any]
+        ] = {}  # id(site) -> sink, in application order
         routes = _RouteState(accepted=accepted)
         work = replace(
             config,
@@ -340,7 +388,11 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             routes.upcoming.pop(id(site), None)
             ranks.append(rank[id(site)])
             if id(site) in covered:
-                report.results.append(SiteResult(site=site, status=SiteStatus.SKIPPED, why=covered[id(site)]))
+                report.results.append(
+                    SiteResult(
+                        site=site, status=SiteStatus.SKIPPED, why=covered[id(site)]
+                    )
+                )
                 continue
             if site.via_wrapper:
                 report.results.append(_apply_one(site, work, client, report))
@@ -357,17 +409,40 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             )
             if blocked:
                 # Not rewritten against a base that is still broken.
-                result = SiteResult(site=site, status=SiteStatus.NEEDS_HUMAN, error=blocked, why=blocked)
+                result = SiteResult(
+                    site=site, status=SiteStatus.NEEDS_HUMAN, error=blocked, why=blocked
+                )
             else:
-                result = _apply_one(moved, work, client, report, sink=sink) if moved else None
+                result = (
+                    _apply_one(moved, work, client, report, sink=sink)
+                    if moved
+                    else None
+                )
             slots[id(site)] = len(report.results)
-            report.results.append(result or SiteResult(site=site, status=SiteStatus.SKIPPED, why="line rewritten by an earlier fix in this file"))
+            report.results.append(
+                result
+                or SiteResult(
+                    site=site,
+                    status=SiteStatus.SKIPPED,
+                    why="line rewritten by an earlier fix in this file",
+                )
+            )
             if result is not None and result.status == SiteStatus.FIXED_UNVERIFIED:
                 accepted[id(site)] = sink
         if not report.timed_out:
             _retry_routed(work, client, report, originals, texts_of, slots)
             _drop_traced_reads(work, report, originals, texts_of, slots)
-            _final_recheck(config, scratch, report, originals, texts_of, slots, accepted, work, client)
+            _final_recheck(
+                config,
+                scratch,
+                report,
+                originals,
+                texts_of,
+                slots,
+                accepted,
+                work,
+                client,
+            )
         failure = ""
         stashed: dict[str, str] = {}
         checked_flakes = False
@@ -375,7 +450,15 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             if _mark_timed_out(config, started, report):
                 failure = ""
                 break
-            ok, output = _check(config, scratch, report, lines, accepted=accepted, originals=originals, final=False)
+            ok, output = _check(
+                config,
+                scratch,
+                report,
+                lines,
+                accepted=accepted,
+                originals=originals,
+                final=False,
+            )
             if report.suite_blocked:
                 # Command never started (or baseline already couldn't): keep
                 # rewrites, do not model-retry or bisect.
@@ -394,19 +477,25 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             # name stays imported and the module cannot load. That is not a
             # failure of the other rewrites: keep them, and do not call the ones
             # in that module verified.
-            if _absorb_blocked_import(output, report, scratch, originals, accepted, slots, lines, stashed):
+            if _absorb_blocked_import(
+                output, report, scratch, originals, accepted, slots, lines, stashed
+            ):
                 failure = ""
                 break
             # Collection/load ImportError for a module the rewrite did not add:
             # keep the edits, do not model-retry or revert.
-            if _import_failure_only(output) and not _rewrite_introduced_missing(output, accepted, originals):
+            if _import_failure_only(output) and not _rewrite_introduced_missing(
+                output, accepted, originals
+            ):
                 failure = ""
                 break
             # An empty blame used to stand for every accepted rewrite, so one
             # unlocated failure reverted the batch. Leave them in place and
             # separate the cause after the retries.
             blamed = _blame(output, scratch, accepted)
-            others_failed = any(item.status == SiteStatus.NEEDS_HUMAN for item in report.results)
+            others_failed = any(
+                item.status == SiteStatus.NEEDS_HUMAN for item in report.results
+            )
             if (
                 not blamed
                 and len(accepted) == 1
@@ -423,37 +512,72 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 failure = ""
                 break
             for key in blamed:
-                sink = accepted.pop(key)
+                sink = accepted.pop(key, None)
+                if sink is None:
+                    continue
                 site = sink["site"]
                 _rebuild(scratch, originals, accepted, texts_of, site.path)
                 moved = _relocate(scratch, site, texts_of[key])
-                note = trim_test_feedback(output)
+                note = trim_test_feedback(
+                    output, selection_note=report.selection_note()
+                )
                 retry_sink: dict[str, Any] = {"site": site}
                 result = None
                 used = report.results[slots[key]].attempts
                 routes.key = key
-                if moved is not None and used < config.settings.max_attempts and sink.get("tokens", 0) < config.settings.max_tokens_per_site:
+                if (
+                    moved is not None
+                    and used < config.settings.max_attempts
+                    and sink.get("tokens", 0) < config.settings.max_tokens_per_site
+                ):
                     feedback = (
                         "Your previous rewrite passed the static check but the tests failed:\n"
                         f"{sink.get('block', '')}\nTest output:\n{note}"
                     )
-                    result = _apply_one(moved, work, client, report, feedback=feedback, spent=sink.get("tokens", 0), used=used, sink=retry_sink)
+                    result = _apply_one(
+                        moved,
+                        work,
+                        client,
+                        report,
+                        feedback=feedback,
+                        spent=sink.get("tokens", 0),
+                        used=used,
+                        sink=retry_sink,
+                    )
                 if result is not None and result.status == SiteStatus.FIXED_UNVERIFIED:
                     accepted[key] = retry_sink
                     report.results[slots[key]] = result
                 else:
                     _rebuild(scratch, originals, accepted, texts_of, site.path)
-                    report.results[slots[key]] = _reverted(result or report.results[slots[key]], site, note)
+                    report.results[slots[key]] = _reverted(
+                        result or report.results[slots[key]], site, note
+                    )
             _retry_routed(work, client, report, originals, texts_of, slots)
         if not report.timed_out:
             _retry_routed(work, client, report, originals, texts_of, slots)
             _drop_traced_reads(work, report, originals, texts_of, slots)
         # Final verdict: always the full suite. Targeted runs only guide retries.
         if accepted and not report.suite_blocked and not report.timed_out:
-            _final_recheck(config, scratch, report, originals, texts_of, slots, accepted, work, client)
+            _final_recheck(
+                config,
+                scratch,
+                report,
+                originals,
+                texts_of,
+                slots,
+                accepted,
+                work,
+                client,
+            )
         if accepted and not report.suite_blocked and not report.timed_out:
             ok, output = _check(
-                config, scratch, report, lines, accepted=accepted, originals=originals, final=True
+                config,
+                scratch,
+                report,
+                lines,
+                accepted=accepted,
+                originals=originals,
+                final=True,
             )
             if report.suite_blocked:
                 failure = ""
@@ -473,36 +597,94 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             blamed = _blame(failure, scratch, accepted)
             if blamed:
                 # These were retried above and the failure still names them.
-                _drop_sites(scratch, originals, accepted, texts_of, slots, report, blamed, failure)
+                _drop_sites(
+                    scratch,
+                    originals,
+                    accepted,
+                    texts_of,
+                    slots,
+                    report,
+                    blamed,
+                    failure,
+                )
                 ok, output = (
-                    _check(config, scratch, report, lines, accepted=accepted, originals=originals, final=True)
+                    _check(
+                        config,
+                        scratch,
+                        report,
+                        lines,
+                        accepted=accepted,
+                        originals=originals,
+                        final=True,
+                    )
                     if accepted
                     else (True, "")
                 )
                 if report.suite_blocked:
                     failure = ""
                 else:
-                    if ok and accepted and _final_recheck(config, scratch, report, originals, texts_of, slots, accepted, work, client) and accepted:
+                    if (
+                        ok
+                        and accepted
+                        and _final_recheck(
+                            config,
+                            scratch,
+                            report,
+                            originals,
+                            texts_of,
+                            slots,
+                            accepted,
+                            work,
+                            client,
+                        )
+                        and accepted
+                    ):
                         # A rewrite that leaned on a reverted one was dropped too: confirm the rest again.
                         ok, output = _check(
-                            config, scratch, report, lines, accepted=accepted, originals=originals, final=True
+                            config,
+                            scratch,
+                            report,
+                            lines,
+                            accepted=accepted,
+                            originals=originals,
+                            final=True,
                         )
                     failure = "" if ok or report.suite_blocked else output
-            if failure and accepted and not report.suite_blocked and not report.timed_out:
+            if (
+                failure
+                and accepted
+                and not report.suite_blocked
+                and not report.timed_out
+            ):
                 # A held-back site, or a failure the traceback does not locate,
                 # must not take the other rewrites with it.
                 failure = _separate_failures(
-                    config, scratch, report, lines, originals, texts_of, slots, accepted, failure
+                    config,
+                    scratch,
+                    report,
+                    lines,
+                    originals,
+                    texts_of,
+                    slots,
+                    accepted,
+                    failure,
                 )
         for path, text in stashed.items():
             _write_file(scratch, path, text)
-        if accepted and not failure and not report.suite_blocked and not report.timed_out:
+        if (
+            accepted
+            and not failure
+            and not report.suite_blocked
+            and not report.timed_out
+        ):
             report.trace_note = _cover(config, scratch, lines)
-        for key in accepted:
+        for key in accepted:  # noqa: PLC0206
             done = report.results[slots[key]]
             hold = accepted[key].get("hold")
             if hold:
-                report.results[slots[key]] = replace(done, status=SiteStatus.NEEDS_HUMAN, error=hold, why=hold)
+                report.results[slots[key]] = replace(
+                    done, status=SiteStatus.NEEDS_HUMAN, error=hold, why=hold
+                )
                 continue
             why = _why_when_uncalled(accepted, key) or done.why
             site = accepted[key]["site"]
@@ -518,8 +700,14 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 )
                 continue
             note = lines.gaps.get(site.path, "")
-            review = _review_drops(originals.get(site.path, ""), _read(scratch / site.path), site.line)
-            kw = [name for name in (done.dropped or []) if repr(name) not in (review or "")]
+            review = _review_drops(
+                originals.get(site.path, ""), _read(scratch / site.path), site.line
+            )
+            kw = [
+                name
+                for name in (done.dropped or [])
+                if repr(name) not in (review or "")
+            ]
             if kw:
                 shown = ", ".join(repr(name) for name in kw)
                 review = f"{review}, {shown}" if review else f"drops {shown}"
@@ -530,27 +718,46 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 # Tests can still pass. Never call that verified.
                 if note and note not in review:
                     review = f"{review} {note}"
-                report.results[slots[key]] = replace(done, status=SiteStatus.FIXED_NEEDS_REVIEW, why=review, error="")
+                report.results[slots[key]] = replace(
+                    done, status=SiteStatus.FIXED_NEEDS_REVIEW, why=review, error=""
+                )
                 continue
-            unproven = _uncovered_why(lines.last, site.path, originals[site.path], accepted[key].get("block", ""), why)
+            unproven = _uncovered_why(
+                lines.last,
+                site.path,
+                originals[site.path],
+                accepted[key].get("block", ""),
+                why,
+            )
             if unproven:
                 # The tests pass, but none of them runs this rewrite: never "verified".
                 if note and note not in unproven:
                     unproven = f"{unproven} {note}"
-                report.results[slots[key]] = replace(done, status=SiteStatus.FIXED_NOT_COVERED, why=unproven)
+                report.results[slots[key]] = replace(
+                    done, status=SiteStatus.FIXED_NOT_COVERED, why=unproven
+                )
                 continue
             if note and note not in why:
                 why = f"{why} {note}".strip()
-            report.results[slots[key]] = replace(done, status=SiteStatus.FIXED_VERIFIED, why=why)
+            report.results[slots[key]] = replace(
+                done, status=SiteStatus.FIXED_VERIFIED, why=why
+            )
         for path, before in originals.items():
             after = _read(scratch / path)
             for key in accepted:
                 if report.results[slots[key]].site.path == path:
-                    report.results[slots[key]].diff = unified_diff_for(path, before, after)
+                    report.results[slots[key]].diff = unified_diff_for(
+                        path, before, after
+                    )
             if config.write and after != before:
                 _write_file(config.root, path, after)
         if len(ranks) == len(report.results):
-            report.results[:] = [item for _rank, item in sorted(zip(ranks, report.results), key=lambda pair: pair[0])]
+            report.results[:] = [
+                item
+                for _rank, item in sorted(
+                    zip(ranks, report.results), key=lambda pair: pair[0]
+                )
+            ]
 
 
 def _read(path: Path) -> str:
@@ -560,17 +767,38 @@ def _read(path: Path) -> str:
         return ""
 
 
-def _run_cmd(command: str, cwd: Path, env: dict[str, str] | None = None) -> tuple[bool, str, int]:
+def _run_cmd(
+    command: str, cwd: Path, env: dict[str, str] | None = None
+) -> tuple[bool, str, int]:
     try:
-        proc = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, check=False, env=env)
+        proc = subprocess.run(
+            command,
+            shell=True,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
     except (FileNotFoundError, NotADirectoryError) as exc:
         return False, str(exc), 127
     except OSError as exc:
-        if getattr(exc, "errno", None) in {errno.ENOENT, errno.EACCES, errno.ENOEXEC, errno.EISDIR}:
-            code = 126 if exc.errno in {errno.EACCES, errno.ENOEXEC, errno.EISDIR} else 127
+        if getattr(exc, "errno", None) in {
+            errno.ENOENT,
+            errno.EACCES,
+            errno.ENOEXEC,
+            errno.EISDIR,
+        }:
+            code = (
+                126 if exc.errno in {errno.EACCES, errno.ENOEXEC, errno.EISDIR} else 127
+            )
             return False, str(exc), code
         raise
-    return proc.returncode == 0, ((proc.stdout or "") + (proc.stderr or "")).strip(), proc.returncode
+    return (
+        proc.returncode == 0,
+        ((proc.stdout or "") + (proc.stderr or "")).strip(),
+        proc.returncode,
+    )
 
 
 @dataclass
@@ -587,7 +815,9 @@ class _Lines:
     gaps: dict[str, str] = field(default_factory=dict)
 
 
-def _mark_suite_blocked(report: ApplyReport, output: str, exit_code: int | None = None) -> bool:
+def _mark_suite_blocked(
+    report: ApplyReport, output: str, exit_code: int | None = None
+) -> bool:
     """Record ``suite_blocked`` when the test command never started. True if so."""
     if not command_could_not_run(exit_code=exit_code, output=output):
         return False
@@ -615,18 +845,29 @@ def _line_hits(config: ApplyConfig) -> LineHitMap:
     return config.baseline.line_hits
 
 
-def _targeted_command(
+def _requested_tests(accepted: dict[int, dict[str, Any]]) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for sink in accepted.values():
+        edit = sink.get("edit")
+        tests = getattr(edit, "tests", ()) if edit is not None else ()
+        for item in tests or ():
+            text = str(item or "").strip()
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            found.append(text)
+    return found
+
+
+def _targeted_selection(
     config: ApplyConfig,
     scratch: Path,
     accepted: dict[int, dict[str, Any]],
     originals: dict[str, str],
-) -> tuple[str | None, str]:
-    """Narrowed pytest command for retry loops, or ``(None, reason)`` to use full."""
+) -> IterationTests:
     if not config.targeted_tests:
-        return None, "disabled"
-    cov = _line_hits(config)
-    if not cov.collected and not cov.lines:
-        return None, "map-missing"
+        return IterationTests(None, [], "disabled", why="disabled")
     changes: dict[str, set[int]] = {}
     for sink in accepted.values():
         site = sink["site"]
@@ -635,17 +876,30 @@ def _targeted_command(
         linenos = changed_line_numbers(before, after)
         if linenos:
             changes.setdefault(site.path.replace("\\", "/"), set()).update(linenos)
-    nodes = cov.tests_for_changes(changes)
-    modules = module_names_for_paths(set(changes))
-    for prefix in importing_test_files(scratch, modules):
-        if prefix not in nodes and not any(n.startswith(prefix) for n in nodes):
-            nodes.append(prefix)
-    if not nodes:
-        return None, "no-matching-tests"
-    narrowed = select_pytest(config.test_cmd or "", nodes)
-    if not narrowed:
-        return None, "not-pytest"
-    return narrowed, "targeted"
+        else:
+            changes.setdefault(site.path.replace("\\", "/"), set())
+    known = set(config.baseline.outcomes) if config.baseline is not None else None
+    return select_iteration_tests(
+        config.test_cmd or "",
+        scratch,
+        changed_lines=changes,
+        line_hits=_line_hits(config),
+        changed_paths=set(changes),
+        requested=_requested_tests(accepted),
+        known_nodes=known,
+    )
+
+
+def _targeted_command(
+    config: ApplyConfig,
+    scratch: Path,
+    accepted: dict[int, dict[str, Any]],
+    originals: dict[str, str],
+) -> tuple[str | None, str]:
+    selection = _targeted_selection(config, scratch, accepted, originals)
+    if selection.command:
+        return selection.command, "targeted"
+    return None, selection.reason or "no-matching-tests"
 
 
 def _check(
@@ -675,15 +929,22 @@ def _check(
     env = dict(os.environ)
     command = config.test_cmd or ""
     scope = "full"
+    selection: IterationTests | None = None
     if not final and accepted is not None and originals is not None:
-        narrowed, reason = _targeted_command(config, scratch, accepted, originals)
-        if narrowed:
-            command = narrowed
+        selection = _targeted_selection(config, scratch, accepted, originals)
+        if selection.command:
+            command = selection.command
             scope = "targeted"
         else:
-            scope = f"full({reason})"
+            scope = selection.scope
     if not final:
         report.test_scope = scope
+        if selection is not None:
+            report.test_targets = list(selection.targets)
+            report.test_select_why = selection.why or selection.reason
+        else:
+            report.test_targets = []
+            report.test_select_why = ""
     if config.baseline is None:
         ok, output, code = _run_cmd(command, scratch, env)
         report.missing = []
@@ -701,7 +962,10 @@ def _check(
         if scope.startswith("targeted"):
             report.missing = []
             report.new_failures = list(verdict.new)
-            ok, output = (not verdict.new), ("" if not verdict.new else focus(run, verdict))
+            ok, output = (
+                (not verdict.new),
+                ("" if not verdict.new else focus(run, verdict)),
+            )
         else:
             report.missing = list(verdict.missing)
             report.new_failures = verdict.new + verdict.missing
@@ -758,7 +1022,9 @@ def _trace_gaps(record: LineRecord, output: str, paths: list[str]) -> dict[str, 
         if record.hits.get(path):
             continue
         if _failed_to_load(output, path):
-            gaps[path] = f"Line data is incomplete: {path} failed to load, so its executed lines were not recorded."
+            gaps[path] = (
+                f"Line data is incomplete: {path} failed to load, so its executed lines were not recorded."
+            )
     return gaps
 
 
@@ -776,7 +1042,11 @@ def _clear_flakes(config: ApplyConfig, scratch: Path, report: ApplyReport) -> bo
     True when every one of them passes, so no rewrite is to blame. Those ids
     are recorded as flaky. A failure that cannot be run on its own is left
     in place."""
-    ids = [item for item in (report.new_failures or []) if item and item != "(test command)"]
+    ids = [
+        item
+        for item in (report.new_failures or [])
+        if item and item != "(test command)"
+    ]
     if not ids or not config.test_cmd:
         return False
     still: list[str] = []
@@ -792,7 +1062,9 @@ def _clear_flakes(config: ApplyConfig, scratch: Path, report: ApplyReport) -> bo
         finally:
             report.retest_runs += 1
             report.retest_seconds += time.perf_counter() - started
-        failed = run.outcomes.get(node) in {"failed", "error"} or (not run.outcomes and run.exit_code != 0)
+        failed = run.outcomes.get(node) in {"failed", "error"} or (
+            not run.outcomes and run.exit_code != 0
+        )
         if failed:
             still.append(node)
     if still:
@@ -818,7 +1090,7 @@ def _drop_sites(
     failure: str,
 ) -> None:
     """Take these rewrites back out. A site already held back keeps that reason."""
-    note = trim_test_feedback(failure)
+    note = trim_test_feedback(failure, selection_note=report.selection_note())
     for key in keys:
         sink = accepted.pop(key, None)
         if sink is None:
@@ -831,7 +1103,9 @@ def _drop_sites(
                 previous, status=SiteStatus.NEEDS_HUMAN, error=message, why=message
             )
             continue
-        report.results[slots[key]] = _reverted(report.results[slots[key]], sink["site"], note)
+        report.results[slots[key]] = _reverted(
+            report.results[slots[key]], sink["site"], note
+        )
 
 
 def _separate_failures(
@@ -880,7 +1154,11 @@ def _separate_failures(
         also restores the report's failure lists, so a subset cannot overwrite
         the failure being separated."""
         saved = list(accepted.items())
-        saved_pre, saved_new, saved_missing = report.preexisting, report.new_failures, list(report.missing)
+        saved_pre, saved_new, saved_missing = (
+            report.preexisting,
+            report.new_failures,
+            list(report.missing),
+        )
         wanted = set(keep)
         accepted.clear()
         for key, sink in saved:
@@ -953,10 +1231,14 @@ def _separate_failures(
 
     suspect = {sink["site"].path for sink in accepted.values() if sink.get("hold")}
     suspect.update(
-        result.site.path for result in report.results if result.status == SiteStatus.NEEDS_HUMAN
+        result.site.path
+        for result in report.results
+        if result.status == SiteStatus.NEEDS_HUMAN
     )
     inside = [key for key, sink in accepted.items() if sink["site"].path in suspect]
-    outside = [key for key, sink in accepted.items() if sink["site"].path not in suspect]
+    outside = [
+        key for key, sink in accepted.items() if sink["site"].path not in suspect
+    ]
     if inside and outside and budget():
         tried = with_keys(outside)
         if tried is not None and tried[0]:
@@ -965,7 +1247,14 @@ def _separate_failures(
             # every rewrite that shares the file.
             found = culprits(inside)
             _drop_sites(
-                scratch, originals, accepted, texts, slots, report, found if found is not None else inside, failure
+                scratch,
+                originals,
+                accepted,
+                texts,
+                slots,
+                report,
+                found if found is not None else inside,
+                failure,
             )
             return ""
 
@@ -979,12 +1268,25 @@ def _separate_failures(
             return ""
         if confirmed is None:
             # No run left to tell the rest apart: they go back with the failure.
-            _drop_sites(scratch, originals, accepted, texts, slots, report, list(accepted), failure)
+            _drop_sites(
+                scratch,
+                originals,
+                accepted,
+                texts,
+                slots,
+                report,
+                list(accepted),
+                failure,
+            )
             return ""
         failure = confirmed[1]
-        _drop_sites(scratch, originals, accepted, texts, slots, report, list(accepted), failure)
+        _drop_sites(
+            scratch, originals, accepted, texts, slots, report, list(accepted), failure
+        )
         return ""
-    _drop_sites(scratch, originals, accepted, texts, slots, report, list(accepted), failure)
+    _drop_sites(
+        scratch, originals, accepted, texts, slots, report, list(accepted), failure
+    )
     return ""
 
 
@@ -1002,7 +1304,9 @@ def _review_drops(original: str, patched: str, line: int) -> str:
     return f"drops {shown}"
 
 
-def _uncovered_why(record: LineRecord | None, path: str, original: str, block: str, why: str) -> str:
+def _uncovered_why(
+    record: LineRecord | None, path: str, original: str, block: str, why: str
+) -> str:
     """The reason a fix whose tests pass is still unproven; ``""`` when a test ran
     every statement it changed."""
     found = block_reach(record, path, original, block)
@@ -1020,7 +1324,13 @@ def _uncovered_why(record: LineRecord | None, path: str, original: str, block: s
     return f"{reason} The change: {why}" if why else reason
 
 
-def _rebuild(scratch: Path, originals: dict[str, str], accepted: dict[int, dict[str, Any]], texts: dict[int, str], path: str) -> None:
+def _rebuild(
+    scratch: Path,
+    originals: dict[str, str],
+    accepted: dict[int, dict[str, Any]],
+    texts: dict[int, str],
+    path: str,
+) -> None:
     """The file as its original plus every accepted edit, re-spliced in order."""
     _write_file(scratch, path, originals[path])
     for key, sink in list(accepted.items()):
@@ -1033,7 +1343,9 @@ def _rebuild(scratch: Path, originals: dict[str, str], accepted: dict[int, dict[
                 raise PatchError("site line not found")
             pack = build_context_pack(scratch, moved)
             patched, _diff, span = splice_edit_with_span(pack, sink["edit"])
-            patched, span = drop_unused_imports(pack.full_source, patched, span, path, scratch)
+            patched, span = drop_unused_imports(
+                pack.full_source, patched, span, path, scratch
+            )
             patched, _span = dedupe_added_imports(pack.full_source, patched, span)
         except (PatchError, ContextError):
             accepted.pop(key)
@@ -1041,13 +1353,17 @@ def _rebuild(scratch: Path, originals: dict[str, str], accepted: dict[int, dict[
         _write_file(scratch, path, patched)
 
 
-def _blame(output: str, scratch: Path, accepted: dict[int, dict[str, Any]]) -> list[int]:
+def _blame(
+    output: str, scratch: Path, accepted: dict[int, dict[str, Any]]
+) -> list[int]:
     """Sites a test failure points at: a traceback line inside the rewrite, or a
     name the failure reports (ImportError, NameError, AttributeError) that the
     rewrite mentions. Otherwise the sites whose file the output names."""
     located: dict[str, list[int]] = {}
     for match in re.finditer(r'([\w./\\-]+\.py)(?::|", line )(\d+)', output):
-        located.setdefault(match.group(1).replace("\\", "/"), []).append(int(match.group(2)))
+        located.setdefault(match.group(1).replace("\\", "/"), []).append(
+            int(match.group(2))
+        )
     names = set(re.findall(r"(?:cannot import name|name|attribute) '(\w+)'", output))
     by_line: list[int] = []
     by_file: list[int] = []
@@ -1058,8 +1374,12 @@ def _blame(output: str, scratch: Path, accepted: dict[int, dict[str, Any]]) -> l
         at = text.find(block) if block else -1
         first = text.count("\n", 0, at) + 1 if at >= 0 else 0
         last = first + block.count("\n")
-        lines = [n for shown, found in located.items() if shown.endswith(path) for n in found]
-        if (at >= 0 and any(first <= n <= last for n in lines)) or any(re.search(rf"\b{name}\b", block) for name in names):
+        lines = [
+            n for shown, found in located.items() if shown.endswith(path) for n in found
+        ]
+        if (at >= 0 and any(first <= n <= last for n in lines)) or any(
+            re.search(rf"\b{name}\b", block) for name in names
+        ):
             by_line.append(key)
         elif lines or path in output:
             by_file.append(key)
@@ -1084,9 +1404,7 @@ def _absorb_blocked_import(
     if not blocked:
         return False
     _park_unloaded(blocked, scratch, originals, accepted, slots, report, stashed)
-    if accepted and not _import_failure_only(output):
-        return False
-    return True
+    return not (accepted and not _import_failure_only(output))
 
 
 def _held_back_imports(
@@ -1104,9 +1422,9 @@ def _held_back_imports(
         site = result.site
         source = _read(scratch / site.path) or originals.get(site.path, "")
         for name in sorted(removed_names(source, site)):
-            if re.search(rf"cannot import name ['\"]{re.escape(name)}['\"]", output) or (
-                f"'{name}'" in output and "ImportError" in output
-            ):
+            if re.search(
+                rf"cannot import name ['\"]{re.escape(name)}['\"]", output
+            ) or (f"'{name}'" in output and "ImportError" in output):
                 found.append((site.path, site.line, name))
     return found
 
@@ -1115,9 +1433,9 @@ def _import_failure_only(output: str) -> bool:
     """The suite failed while loading, with no assertion failure beside it."""
     if not output or not is_imports_failure(output):
         return False
-    if "AssertionError" in output or re.search(r"^FAILED\s+", output, re.M):
-        return False
-    return True
+    return not (
+        "AssertionError" in output or re.search(r"^FAILED\s+", output, re.MULTILINE)
+    )
 
 
 _MISSING_MODULE = re.compile(
@@ -1221,7 +1539,11 @@ def _reverted(result: SiteResult, site: ImpactSite, note: str) -> SiteResult:
 
 def _names_removed_class(site: ImpactSite) -> bool:
     tail = (site.expr.split() or [""])[-1].rsplit(".", 1)[-1]
-    return site.kind == "removed" and tail[:1].isupper() and tail == site.symbol.rsplit(".", 1)[-1]
+    return (
+        site.kind == "removed"
+        and tail[:1].isupper()
+        and tail == site.symbol.rsplit(".", 1)[-1]
+    )
 
 
 def _site_lines_by_path(sites: list[ImpactSite]) -> dict[str, frozenset[int]]:
@@ -1232,7 +1554,9 @@ def _site_lines_by_path(sites: list[ImpactSite]) -> dict[str, frozenset[int]]:
     return {path: frozenset(lines) for path, lines in grouped.items()}
 
 
-def _one_per_function(root: Path, sites: list[ImpactSite]) -> tuple[dict[int, str], dict[int, str]]:
+def _one_per_function(
+    root: Path, sites: list[ImpactSite]
+) -> tuple[dict[int, str], dict[int, str]]:
     """The rewrite replaces a whole function and the recheck covers its span,
     so one site per enclosing function *and removed symbol* is enough; the
     rest of that same symbol point at it. Different symbols in the same
@@ -1254,7 +1578,9 @@ def _one_per_function(root: Path, sites: list[ImpactSite]) -> tuple[dict[int, st
         key = (site.path, span[2] if span else -site.line, site.symbol or site.change)
         lead = first.setdefault(key, site)
         if lead is not site:
-            covered[id(site)] = f"same function as {lead.path}:{lead.line}; covered by that rewrite and its recheck"
+            covered[id(site)] = (
+                f"same function as {lead.path}:{lead.line}; covered by that rewrite and its recheck"
+            )
         elif 0 < site.line <= len(lines):
             texts[id(site)] = lines[site.line - 1].strip()
     return covered, texts
@@ -1274,7 +1600,11 @@ def _lines_with_expr(source: str, expr: str) -> list[int]:
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return [number for number, line in enumerate(source.splitlines(), 1) if needle in line]
+        return [
+            number
+            for number, line in enumerate(source.splitlines(), 1)
+            if needle in line
+        ]
     hits: list[int] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -1289,7 +1619,11 @@ def _lines_with_expr(source: str, expr: str) -> list[int]:
                 text = ast.unparse(node)
             except Exception:  # noqa: BLE001
                 text = ""
-            if _expr_matches(text, needle) or node.attr == needle.rsplit(".", 1)[-1] and needle.endswith(node.attr):
+            if (
+                _expr_matches(text, needle)
+                or node.attr == needle.rsplit(".", 1)[-1]
+                and needle.endswith(node.attr)
+            ):
                 hits.append(node.lineno)
         elif isinstance(node, ast.Name) and (
             node.id == needle or needle.endswith("." + node.id)
@@ -1298,12 +1632,19 @@ def _lines_with_expr(source: str, expr: str) -> list[int]:
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 bound = alias.asname or alias.name
-                if needle in {bound, alias.name, f"import {bound}", f"import {alias.name}"}:
+                if needle in {
+                    bound,
+                    alias.name,
+                    f"import {bound}",
+                    f"import {alias.name}",
+                }:
                     hits.append(node.lineno)
                     break
     if hits:
         return sorted(set(hits))
-    return [number for number, line in enumerate(source.splitlines(), 1) if needle in line]
+    return [
+        number for number, line in enumerate(source.splitlines(), 1) if needle in line
+    ]
 
 
 def _relocate(root: Path, site: ImpactSite, text: str) -> ImpactSite | None:
@@ -1317,7 +1658,9 @@ def _relocate(root: Path, site: ImpactSite, text: str) -> ImpactSite | None:
     except OSError:
         return site
     lines = source.splitlines()
-    if not text or (0 < site.line <= len(lines) and lines[site.line - 1].strip() == text):
+    if not text or (
+        0 < site.line <= len(lines) and lines[site.line - 1].strip() == text
+    ):
         return site
     hits = [number for number, line in enumerate(lines, 1) if line.strip() == text]
     if not hits:
@@ -1349,7 +1692,9 @@ def _import_statements_only(function_source: str) -> str:
     return "".join(chunks)
 
 
-def _clamp_import_site_edit(pack: ContextPack, edit: ModelEdit, config: ApplyConfig) -> ModelEdit:
+def _clamp_import_site_edit(
+    pack: ContextPack, edit: ModelEdit, config: ApplyConfig
+) -> ModelEdit:
     """Import sites may only change their import span; drop swallowed call edits.
 
     When ``function_source`` mixes import statements with other code (a whole-file
@@ -1363,7 +1708,9 @@ def _clamp_import_site_edit(pack: ContextPack, edit: ModelEdit, config: ApplyCon
     ):
         return edit
     imports_only = _import_statements_only(edit.function_source)
-    whole_file = _has_non_import_stmts(edit.function_source) and bool(imports_only.strip())
+    whole_file = _has_non_import_stmts(edit.function_source) and bool(
+        imports_only.strip()
+    )
     clamped = imports_only if whole_file else edit.function_source
     peers = set(config.site_lines.get(pack.file_path, ()))
     peers.discard(pack.site.line)
@@ -1371,7 +1718,12 @@ def _clamp_import_site_edit(pack: ContextPack, edit: ModelEdit, config: ApplyCon
     if whole_file:
         # Whole-file answer: do not also rewrite calls via line_edits.
         kept_edits = ()
-    return ModelEdit(function_source=clamped, new_imports=edit.new_imports, line_edits=kept_edits)
+    return ModelEdit(
+        function_source=clamped,
+        new_imports=edit.new_imports,
+        line_edits=kept_edits,
+        tests=edit.tests,
+    )
 
 
 def _has_non_import_stmts(function_source: str) -> bool:
@@ -1435,13 +1787,18 @@ def _apply_one(
     if not requires:
         # A removed callable: what each replacement candidate needs, so the first
         # rewrite builds the arguments it takes instead of keeping the old ones.
-        requires = _required_parameters(config, site, [c.get("symbol", "") for c in pack.candidates])
+        requires = _required_parameters(
+            config, site, [c.get("symbol", "") for c in pack.candidates]
+        )
     if requires:
         pack.release_diff["new_release_requires"] = requires
         helpers = _repo_helpers(
             config,
             site,
-            (pack.function_start_line, pack.function_end_line or pack.function_start_line),
+            (
+                pack.function_start_line,
+                pack.function_end_line or pack.function_start_line,
+            ),
             [site.symbol, *[c.get("symbol", "") for c in pack.candidates]],
         )
         if helpers:
@@ -1486,15 +1843,26 @@ def _apply_one(
             edit = resolve_line_edits(pack, parse_model_edit(edit_text))
             edit = _clamp_import_site_edit(pack, edit, config)
             patched, diff, span = splice_edit_with_span(pack, edit)
-            cleaned, span = drop_unused_imports(pack.full_source, patched, span, site.path, config.root)
+            cleaned, span = drop_unused_imports(
+                pack.full_source, patched, span, site.path, config.root
+            )
             if cleaned != patched:
-                patched, diff = cleaned, unified_diff_for(pack.file_path, pack.full_source, cleaned)
+                patched, diff = (
+                    cleaned,
+                    unified_diff_for(pack.file_path, pack.full_source, cleaned),
+                )
             stripped = _drop_fresh_literal_kwargs(pack, patched, span)
             if stripped != patched:
-                patched, diff = stripped, unified_diff_for(pack.file_path, pack.full_source, stripped)
+                patched, diff = (
+                    stripped,
+                    unified_diff_for(pack.file_path, pack.full_source, stripped),
+                )
             deduped, span = dedupe_added_imports(pack.full_source, patched, span)
             if deduped != patched:
-                patched, diff = deduped, unified_diff_for(pack.file_path, pack.full_source, deduped)
+                patched, diff = (
+                    deduped,
+                    unified_diff_for(pack.file_path, pack.full_source, deduped),
+                )
             last_diff = diff
             repeated = _repeated_decorator(patched, span)
             if repeated:
@@ -1533,9 +1901,18 @@ def _apply_one(
                 # says what changed from the two sources and the findings it cleared.
                 cleared = [*(resolved or []), *earlier]
                 if caught(cleared) or caught_keys(cleared) or not why.strip():
-                    why = change_why(
-                        pack.full_source, patched, site.line, span, site.expr, site.change, cleared
-                    ) or why
+                    why = (
+                        change_why(
+                            pack.full_source,
+                            patched,
+                            site.line,
+                            span,
+                            site.expr,
+                            site.change,
+                            cleared,
+                        )
+                        or why
+                    )
             status = (
                 SiteStatus.FIXED_VERIFIED
                 if config.test_cmd
@@ -1543,7 +1920,9 @@ def _apply_one(
             )
             block = "".join(patched.splitlines(keepends=True)[span[0] - 1 : span[1]])
             if config.test_cmd:
-                unproven = _uncovered_why(record, site.path, pack.full_source, block, why)
+                unproven = _uncovered_why(
+                    record, site.path, pack.full_source, block, why
+                )
                 if unproven:
                     status, why = SiteStatus.FIXED_NOT_COVERED, unproven
             if config.write:
@@ -1567,7 +1946,11 @@ def _apply_one(
             if repeated:
                 # A plain type mismatch was already explained once: a further
                 # attempt rarely does better, so it is handed off for review.
-                kind = "dict keys still do not match" if _KEYED.search(last_error) else "argument type still incompatible"
+                kind = (
+                    "dict keys still do not match"
+                    if _KEYED.search(last_error)
+                    else "argument type still incompatible"
+                )
                 last_error = f"{kind} after one retry: " + last_error
                 break
             mismatched |= _type_mismatches(exc.findings)
@@ -1588,7 +1971,9 @@ def _apply_one(
         why="",
         diff=last_diff,
         attempts=attempts,
-        error=last_error.split("\nNew release signatures", 1)[0].split("\nWhat it requires", 1)[0]
+        error=last_error.split("\nNew release signatures", 1)[0].split(
+            "\nWhat it requires", 1
+        )[0]
         or "max attempts exhausted",
         context=pack,
     )
@@ -1632,10 +2017,7 @@ def _apply_splat_record_field(
         return SiteResult(
             site=site,
             status=SiteStatus.NEEDS_HUMAN,
-            error=(
-                f"cannot delete {record}.{field}: still read elsewhere "
-                f"({listed})"
-            ),
+            error=(f"cannot delete {record}.{field}: still read elsewhere ({listed})"),
             context=pack,
             attempts=0,
         )
@@ -1682,7 +2064,9 @@ def _apply_splat_record_field(
             attempts=0,
         )
     why = f"Removed `{record}.{field}` (no longer accepted by the callee)."
-    status = SiteStatus.FIXED_VERIFIED if config.test_cmd else SiteStatus.FIXED_UNVERIFIED
+    status = (
+        SiteStatus.FIXED_VERIFIED if config.test_cmd else SiteStatus.FIXED_UNVERIFIED
+    )
     block = "".join(patched.splitlines(keepends=True)[span[0] - 1 : span[1]])
     if config.test_cmd:
         unproven = _uncovered_why(record_cov, site.path, pack.full_source, block, why)
@@ -1764,7 +2148,11 @@ def _verify_site_cleared(
     flows: list[dict[str, Any]] = []
     drop_token = DROPPED.set(dropped)
     try:
-        if config.site_cleared is None and config.recheck_impact and config.routes is not None:
+        if (
+            config.site_cleared is None
+            and config.recheck_impact
+            and config.routes is not None
+        ):
             token = FLOWS.set(flows)
             try:
                 _verify_against_release(config, site, patched, span)
@@ -1777,7 +2165,9 @@ def _verify_site_cleared(
         DROPPED.reset(drop_token)
 
 
-def _verify_against_release(config: ApplyConfig, site: ImpactSite, patched: str, span: tuple[int, int]) -> None:
+def _verify_against_release(
+    config: ApplyConfig, site: ImpactSite, patched: str, span: tuple[int, int]
+) -> None:
     if config.site_cleared is not None:
         if not config.site_cleared(config.root, site, patched):
             raise PatchError("impact site still flagged after patch")
@@ -1798,21 +2188,35 @@ def _verify_against_release(config: ApplyConfig, site: ImpactSite, patched: str,
         message = _breaks_message([text for text, _symbol in breaks])
         signatures = _new_signatures(config, site, [symbol for _text, symbol in breaks])
         if signatures:
-            message += "\nNew release signatures (read from its own code):\n" + "\n".join(
-                signatures.values()
+            message += (
+                "\nNew release signatures (read from its own code):\n"
+                + "\n".join(signatures.values())
             )
-        requires = _required_parameters(config, site, [symbol for _text, symbol in breaks])
+        requires = _required_parameters(
+            config, site, [symbol for _text, symbol in breaks]
+        )
         if requires:
-            message += "\nWhat it requires (read from its own code):\n" + "\n".join(requires)
-            helpers = _repo_helpers(config, site, span, [symbol for _text, symbol in breaks])
+            message += "\nWhat it requires (read from its own code):\n" + "\n".join(
+                requires
+            )
+            helpers = _repo_helpers(
+                config, site, span, [symbol for _text, symbol in breaks]
+            )
             if helpers:
-                message += "\nExisting repo helpers that produce this type:\n" + "\n".join(
-                    f"- {item['helper']} ({item['import']}"
-                    + (f"; call as {item['call']}" if item.get("call") else "")
-                    + (f"; {item['note']}" if item.get("note") else "")
-                    + ")"
-                    + (f"\n  Caution: {item['caution']}" if item.get("caution") else "")
-                    for item in helpers
+                message += (
+                    "\nExisting repo helpers that produce this type:\n"
+                    + "\n".join(
+                        f"- {item['helper']} ({item['import']}"
+                        + (f"; call as {item['call']}" if item.get("call") else "")
+                        + (f"; {item['note']}" if item.get("note") else "")
+                        + ")"
+                        + (
+                            f"\n  Caution: {item['caution']}"
+                            if item.get("caution")
+                            else ""
+                        )
+                        for item in helpers
+                    )
                 )
         raise RecheckError(message, [text for text, _symbol in breaks])
 
@@ -1826,7 +2230,9 @@ def _breaks_message(texts: list[str]) -> str:
             shown.append(text)
     if not shown:
         return "rewrite still breaks against the new release"
-    return _fields_once("rewrite still breaks against the new release: " + "; ".join(shown))
+    return _fields_once(
+        "rewrite still breaks against the new release: " + "; ".join(shown)
+    )
 
 
 _FIELDS_AT = re.compile(r"\((?:([\w, ]+) )?fields: ")
@@ -1892,14 +2298,21 @@ def _fill_why(report: ApplyReport) -> None:
     for index, result in enumerate(report.results):
         why = result.why
         if result.status == SiteStatus.NEEDS_HUMAN:
-            why = plain_why(result.error or result.why, result.site.path) or _change_summary(result)
+            why = plain_why(
+                result.error or result.why, result.site.path
+            ) or _change_summary(result)
         elif not why.strip() and result.status in _FIXED:
             why = _change_summary(result)
-        if result.dropped_note and result.status in _FIXED:
-            # One line: a report cell keeps only the first line of ``why``.
-            if result.dropped_note not in why:
-                why = " ".join(why.split()) + " " + result.dropped_note
-        shown_why, shown_error = _fields_once(why, listed), _fields_once(result.error, listed)
+        if (
+            result.dropped_note
+            and result.status in _FIXED
+            and result.dropped_note not in why
+        ):
+            why = " ".join(why.split()) + " " + result.dropped_note
+        shown_why, shown_error = (
+            _fields_once(why, listed),
+            _fields_once(result.error, listed),
+        )
         label = f"{Path(result.site.path).name}:{result.site.line}"
         for text in (why, result.error):
             for start, end, _names in _field_groups(text):
@@ -1965,9 +2378,7 @@ def _finding_matches_site(site: ImpactSite, text: str, symbol: str = "") -> bool
     expr = (site.expr or "").strip()
     if expr and expr in text:
         return True
-    if site.symbol and site.symbol in text:
-        return True
-    return False
+    return bool(site.symbol and site.symbol in text)
 
 
 def _finding_owner(
@@ -2144,7 +2555,11 @@ def _any_param_still_read(source: str) -> str:
         if not params:
             continue
         for child in ast.walk(node):
-            if isinstance(child, ast.Attribute) and isinstance(child.value, ast.Name) and child.value.id in params:
+            if (
+                isinstance(child, ast.Attribute)
+                and isinstance(child.value, ast.Name)
+                and child.value.id in params
+            ):
                 return node.name
             if (
                 isinstance(child, ast.Call)
@@ -2177,7 +2592,9 @@ def _calls(source: str, name: str) -> bool:
         if not isinstance(node, ast.Call):
             continue
         func = node.func
-        called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        called = (
+            func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        )
         if called == name:
             return True
     return False
@@ -2198,7 +2615,9 @@ def _drop_traced_reads(
         sink = routes.accepted.get(key)
         if sink is None:
             continue
-        lingering = [text for text in findings if _expr_remains(sink.get("block") or "", text)]
+        lingering = [
+            text for text in findings if _expr_remains(sink.get("block") or "", text)
+        ]
         if not lingering:
             continue
         routes.accepted.pop(key)
@@ -2243,7 +2662,9 @@ def _final_recheck(
     changed = True
     while changed and accepted:
         changed = False
-        for owner, texts_found in _undefined_names(scratch, originals, accepted, texts).items():
+        for owner, texts_found in _undefined_names(
+            scratch, originals, accepted, texts
+        ).items():
             for text in texts_found:
                 if text not in handed.setdefault(owner, []):
                     handed[owner].append(text)
@@ -2260,8 +2681,13 @@ def _final_recheck(
                 accepted.pop(key)
                 previous = report.results[slots[key]]
                 report.results[slots[key]] = SiteResult(
-                    site=site, status=SiteStatus.NEEDS_HUMAN, diff=previous.diff, attempts=previous.attempts,
-                    error=message, why=message, context=previous.context,
+                    site=site,
+                    status=SiteStatus.NEEDS_HUMAN,
+                    diff=previous.diff,
+                    attempts=previous.attempts,
+                    error=message,
+                    why=message,
+                    context=previous.context,
                 )
                 _rebuild(scratch, originals, accepted, texts, site.path)
                 dropped = changed = True
@@ -2277,8 +2703,13 @@ def _final_recheck(
                     none_token = NONE_CHECK.set(True)
                     try:
                         breaks = remaining_breaks(
-                            scratch, site, body, span=span, fixtures=config.fixtures,
-                            allow_network=config.allow_network, original=originals.get(site.path, ""),
+                            scratch,
+                            site,
+                            body,
+                            span=span,
+                            fixtures=config.fixtures,
+                            allow_network=config.allow_network,
+                            original=originals.get(site.path, ""),
                         )
                     finally:
                         NONE_CHECK.reset(none_token)
@@ -2287,7 +2718,9 @@ def _final_recheck(
             span = span or (site.line, site.line)
             findings: list[str] = []
             for text, symbol in breaks:
-                owner = _accepted_owner(scratch, accepted, key, span, site.path, text, symbol)
+                owner = _accepted_owner(
+                    scratch, accepted, key, span, site.path, text, symbol
+                )
                 if owner is None:
                     findings.append(text)
                 elif text not in handed.setdefault(owner, []):
@@ -2299,7 +2732,18 @@ def _final_recheck(
             accepted.pop(key)
             previous = report.results[slots[key]]
             message = _breaks_message(findings)
-            if _retry_final(work, client, report, originals, texts, slots, key, sink, message, findings):
+            if _retry_final(
+                work,
+                client,
+                report,
+                originals,
+                texts,
+                slots,
+                key,
+                sink,
+                message,
+                findings,
+            ):
                 dropped = changed = True
                 continue
             if all(_UNDEFINED in text for text in findings):
@@ -2310,9 +2754,15 @@ def _final_recheck(
                 _rebuild(scratch, originals, accepted, texts, site.path)
                 changed = True
                 continue
-            depends = _unresolved_dependencies(scratch, report, texts, slots, accepted, findings)
+            depends = _unresolved_dependencies(
+                scratch, report, texts, slots, accepted, findings
+            )
             if depends:
-                message += "; depends on " + ", ".join(depends) + ", whose fix was not applied (needs a human)"
+                message += (
+                    "; depends on "
+                    + ", ".join(depends)
+                    + ", whose fix was not applied (needs a human)"
+                )
             report.results[slots[key]] = SiteResult(
                 site=site,
                 status=SiteStatus.NEEDS_HUMAN,
@@ -2331,7 +2781,10 @@ _UNDEFINED = " is no longer imported or defined after the rewrite at "
 
 
 def _undefined_names(
-    scratch: Path, originals: dict[str, str], accepted: dict[int, dict[str, Any]], texts: dict[int, str]
+    scratch: Path,
+    originals: dict[str, str],
+    accepted: dict[int, dict[str, Any]],
+    texts: dict[int, str],
 ) -> dict[int, list[str]]:
     """Names a changed file still uses (annotations included, even when they are
     never evaluated) that it no longer imports or defines, by the site whose
@@ -2356,7 +2809,10 @@ def _undefined_names(
         for name in sorted(lost):
             if name not in uses:
                 continue
-            owner = next((key for key in keys if name in _bound_by_line(texts.get(key, ""))), None)
+            owner = next(
+                (key for key in keys if name in _bound_by_line(texts.get(key, ""))),
+                None,
+            )
             if owner is None:
                 continue
             site = accepted[owner]["site"]
@@ -2375,7 +2831,9 @@ def _bound_names(tree: ast.Module) -> set[str]:
     names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
-            names.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+            names.update(
+                (alias.asname or alias.name).split(".")[0] for alias in node.names
+            )
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
         elif isinstance(node, ast.arg):
@@ -2409,7 +2867,10 @@ def _used_names(tree: ast.Module) -> dict[str, int]:
         annotations: list[ast.AST] = []
         if isinstance(node, ast.arg) and node.annotation is not None:
             annotations.append(node.annotation)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns is not None:
+        elif (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.returns is not None
+        ):
             annotations.append(node.returns)
         elif isinstance(node, ast.AnnAssign):
             annotations.append(node.annotation)
@@ -2455,7 +2916,9 @@ def _unfixed_feeder(
         result = report.results[slots[other]]
         if result.status != SiteStatus.NEEDS_HUMAN:
             continue
-        if _feeder_blocked_only_by_peers(result, consumer, report, slots, accepted, routes, other):
+        if _feeder_blocked_only_by_peers(
+            result, consumer, report, slots, accepted, routes, other
+        ):
             continue
         where = f"{result.site.path}:{result.site.line}"
         if routes.edge_kind.get((key, other)) == "import":
@@ -2483,7 +2946,10 @@ def _feeder_blocked_only_by_peers(
     message = feeder.error or feeder.why or ""
     if "rewrite still breaks" not in message and "still uses" not in message:
         return False
-    cited = [(p.replace("\\", "/"), int(n)) for p, n in re.findall(r"([^:\s][^:\n]*):(\d+)\b", message)]
+    cited = [
+        (p.replace("\\", "/"), int(n))
+        for p, n in re.findall(r"([^:\s][^:\n]*):(\d+)\b", message)
+    ]
     if not cited:
         return False
     peer_lines = _peer_site_lines(report, slots, accepted, routes, feeder_key, consumer)
@@ -2522,7 +2988,10 @@ def _repeated_decorator(patched: str, span: tuple[int, int]) -> str:
     except SyntaxError:
         return ""
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and span[0] <= node.lineno <= span[1]:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and span[0] <= node.lineno <= span[1]
+        ):
             seen: list[str] = []
             for deco in node.decorator_list:
                 text = ast.unparse(deco)
@@ -2601,8 +3070,15 @@ def _retry_final(
     routes.key = key
     retry_sink: dict[str, Any] = {"site": site}
     result = _apply_one(
-        moved, work, client, report, feedback=feedback, spent=sink.get("tokens", 0),
-        used=max(0, work.settings.max_attempts - 1), sink=retry_sink, resolved=findings,
+        moved,
+        work,
+        client,
+        report,
+        feedback=feedback,
+        spent=sink.get("tokens", 0),
+        used=max(0, work.settings.max_attempts - 1),
+        sink=retry_sink,
+        resolved=findings,
     )
     if result.status != SiteStatus.FIXED_UNVERIFIED:
         _rebuild(work.root, originals, accepted, texts, site.path)
@@ -2613,7 +3089,10 @@ def _retry_final(
 
 
 def _dependency_order(
-    root: Path, sites: list[ImpactSite], covered: dict[int, str], routes: _RouteState | None = None
+    root: Path,
+    sites: list[ImpactSite],
+    covered: dict[int, str],
+    routes: _RouteState | None = None,
 ) -> list[ImpactSite]:
     """Rewrite order from a dependency graph across the sites: producers first.
 
@@ -2646,19 +3125,29 @@ def _dependency_order(
                 binds = set()
         name, _text, start, end = found
         calls = {
-            node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+            node.func.attr
+            if isinstance(node.func, ast.Attribute)
+            else getattr(node.func, "id", "")
             for node in ast.walk(tree)
             if isinstance(node, ast.Call) and start <= node.lineno <= end
         }
         loads = {used for used, line in _used_in_span(tree, (start, end))}
-        annotated = {
-            use["function"]
-            for use in name_uses(source, removed_names(source, site), (start, end))
-            if use.get("param") and not use.get("in_this_function")
-        } if binds else set()
+        annotated = (
+            {
+                use["function"]
+                for use in name_uses(source, removed_names(source, site), (start, end))
+                if use.get("param") and not use.get("in_this_function")
+            }
+            if binds
+            else set()
+        )
         info[id(site)] = {
-            "site": site, "name": name, "calls": calls - {name, ""}, "loads": loads - binds,
-            "binds": binds, "annotated": annotated,
+            "site": site,
+            "name": name,
+            "calls": calls - {name, ""},
+            "loads": loads - binds,
+            "binds": binds,
+            "annotated": annotated,
         }
     nodes = [site for site in sites if id(site) in info]
     hard: dict[int, dict[int, str]] = {id(site): {} for site in nodes}
@@ -2671,7 +3160,11 @@ def _dependency_order(
             theirs = info[id(producer)]
             if mine["name"] and mine["name"] in theirs["calls"]:
                 hard[id(consumer)].setdefault(id(producer), "call")
-            elif theirs["binds"] and producer.path == consumer.path and theirs["binds"] & mine["loads"]:
+            elif (
+                theirs["binds"]
+                and producer.path == consumer.path
+                and theirs["binds"] & mine["loads"]
+            ):
                 hard[id(consumer)].setdefault(id(producer), "import")
             if mine["annotated"] and mine["annotated"] & theirs["calls"]:
                 soft[id(consumer)].add(id(producer))
@@ -2688,20 +3181,28 @@ def _dependency_order(
     order: list[int] = []
     placed: set[int] = set()
     while len(placed) < len(members):
-        ready = [number for number in members if number not in placed and waiting[number] <= placed]
+        ready = [
+            number
+            for number in members
+            if number not in placed and waiting[number] <= placed
+        ]
         if not ready:  # cannot happen once cycles are grouped; keep the given order
             ready = [number for number in members if number not in placed]
         best = min(ready, key=lambda number: rank[members[number][0]])
         placed.add(best)
         order.extend(members[best])
     if routes is not None:
-        for key in hard:
-            outside = [p for p in hard[key] if group[p] != group[key]]
+        for key, hard_edges in hard.items():
+            outside = [p for p in hard_edges if group[p] != group[key]]
             if outside:
-                routes.feeders[key] = sorted(outside, key=lambda item: order.index(item))
-            for p, kind in hard[key].items():
+                routes.feeders[key] = sorted(
+                    outside, key=lambda item: order.index(item)
+                )
+            for p, kind in hard_edges.items():
                 routes.edge_kind[(key, p)] = kind
-            routes.producers[key] = sorted(edges[key], key=lambda item: order.index(item))
+            routes.producers[key] = sorted(
+                edges[key], key=lambda item: order.index(item)
+            )
     by_key = {id(site): site for site in nodes}
     out = [by_key[key] for key in order]
     # Sites outside the graph (covered lines, wrappers, unparsable) keep their place after.
@@ -2778,14 +3279,19 @@ def _name_lines(tree: ast.Module) -> dict[str, set[int]]:
 def _annotations_of(node: ast.AST) -> list[ast.AST]:
     if isinstance(node, ast.arg) and node.annotation is not None:
         return [node.annotation]
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns is not None:
+    if (
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.returns is not None
+    ):
         return [node.returns]
     if isinstance(node, ast.AnnAssign):
         return [node.annotation]
     return []
 
 
-def _with_received_types(config: ApplyConfig, site: ImpactSite, uses: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _with_received_types(
+    config: ApplyConfig, site: ImpactSite, uses: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
     """Add the new-release type an accepted rewrite now passes to each annotated use."""
     routes = config.routes
     if routes is None or not uses:
@@ -2803,7 +3309,9 @@ def _with_received_types(config: ApplyConfig, site: ImpactSite, uses: list[dict[
                     and flow.get("param") == item["param"]
                     and _path_match(flow.get("callee_path", ""), site.path)
                 ):
-                    item["now_receives"] = f"{flow['types']} ({flow['release']}), passed from {flow['from']}"
+                    item["now_receives"] = (
+                        f"{flow['types']} ({flow['release']}), passed from {flow['from']}"
+                    )
                     if flow.get("imports"):
                         item["import_for_it"] = list(flow["imports"])
                     break
@@ -2873,7 +3381,9 @@ def _upcoming_owner(
     return None
 
 
-def _connected(config: ApplyConfig, site: ImpactSite, pack: ContextPack) -> list[dict[str, Any]]:
+def _connected(
+    config: ApplyConfig, site: ImpactSite, pack: ContextPack
+) -> list[dict[str, Any]]:
     """What already rewritten sites now pass into this function, typed by the new release."""
     routes = config.routes
     if routes is None or not pack.function_name:
@@ -2883,7 +3393,9 @@ def _connected(config: ApplyConfig, site: ImpactSite, pack: ContextPack) -> list
         if key == routes.key:
             continue
         for flow in sink.get("flows") or []:
-            if flow.get("callee") != pack.function_name or not _path_match(flow.get("callee_path", ""), site.path):
+            if flow.get("callee") != pack.function_name or not _path_match(
+                flow.get("callee_path", ""), site.path
+            ):
                 continue
             item = {
                 "from": flow["from"],
@@ -2922,7 +3434,11 @@ def _unresolved_dependencies(
         first, last = (span[2], span[3]) if span else (moved.line, moved.line)
         for text in findings:
             located = _finding_at(text)
-            if located and _path_match(located[0], moved.path) and first <= located[1] <= last:
+            if (
+                located
+                and _path_match(located[0], moved.path)
+                and first <= located[1] <= last
+            ):
                 label = f"{result.site.path}:{result.site.line}"
                 if label not in out:
                     out.append(label)
@@ -2944,7 +3460,9 @@ def _with_earlier(message: str, current: list[str], earlier: list[str]) -> str:
     if not missing:
         return message
     head, sep, tail = message.partition("\nNew release signatures")
-    head += "\nEarlier attempts also broke (keep these fixed):\n- " + "\n- ".join(missing)
+    head += "\nEarlier attempts also broke (keep these fixed):\n- " + "\n- ".join(
+        missing
+    )
     return head + sep + tail
 
 
@@ -2989,11 +3507,17 @@ def _reject_incomplete_return_shape(
     subscript on the call / a name bound from it). Alias lines, bare
     ``return <call>`` pass-throughs, and assignment targets are skipped.
     """
+    if apply_mode() != "legacy":
+        return
     if not span_consumes_call_result(
         pack.full_source, pack.function_start_line, pack.function_end_line
     ):
         return
-    shape = pack.release_diff.get("return_shape") if isinstance(pack.release_diff, dict) else None
+    shape = (
+        pack.release_diff.get("return_shape")
+        if isinstance(pack.release_diff, dict)
+        else None
+    )
     if not isinstance(shape, dict) or not shape:
         shape = dict(pack.site.return_shape or {})
     fields = [str(item) for item in (shape.get("attributes") or []) if item]
@@ -3023,7 +3547,9 @@ def _return_path_covered(block: str, path: str) -> bool:
     return False
 
 
-def _drop_fresh_literal_kwargs(pack: ContextPack, patched: str, span: tuple[int, int]) -> str:
+def _drop_fresh_literal_kwargs(
+    pack: ContextPack, patched: str, span: tuple[int, int]
+) -> str:
     """Remove invented optional kwargs the old call never passed.
 
     Drops fresh ``ast.Constant`` values and invented ``Name.attr`` enum-style
@@ -3034,13 +3560,17 @@ def _drop_fresh_literal_kwargs(pack: ContextPack, patched: str, span: tuple[int,
     """
     import ast
 
-    shape = pack.release_diff.get("return_shape") if isinstance(pack.release_diff, dict) else None
+    if apply_mode() != "legacy":
+        return patched
+    shape = (
+        pack.release_diff.get("return_shape")
+        if isinstance(pack.release_diff, dict)
+        else None
+    )
     if not isinstance(shape, dict) or not shape:
         return patched
     old_kwargs = {
-        str(name)
-        for name in (pack.release_diff.get("call_kwargs") or [])
-        if name
+        str(name) for name in (pack.release_diff.get("call_kwargs") or []) if name
     }
     old_constants = _call_constants_at_line(pack.full_source, pack.site.line)
     dependency = pack.site.dependency or ""
@@ -3082,7 +3612,7 @@ def _drop_fresh_literal_kwargs(pack: ContextPack, patched: str, span: tuple[int,
         rebuilt = ast.Call(func=node.func, args=list(node.args), keywords=keep)
         try:
             text = ast.unparse(rebuilt)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S112
             continue
         edits.append((int(start), int(end), int(col), int(end_col), text))
     if not edits:
@@ -3219,6 +3749,8 @@ def _reject_leftover_removed_symbol(
     Monkeypatch assignment targets (``ast.Store``) are included: leaving
     ``pkg.Removed.method = ...`` while reporting the site fixed is rejected.
     """
+    if apply_mode() != "legacy":
+        return
     if site.kind not in {"removed", "renamed"}:
         return
     want = (site.expr or "").strip()
@@ -3236,7 +3768,7 @@ def _reject_leftover_removed_symbol(
             continue
         try:
             text = ast.unparse(node)
-        except Exception:  # noqa: BLE001 — unparse edge cases skip this node
+        except Exception:  # noqa: BLE001, S112 — unparse edge cases skip this node
             continue
         if text == want:
             raise PatchError(
@@ -3254,9 +3786,11 @@ def _exception_path_like(name: str) -> bool:
     leaf = parts[-1]
     if not leaf[:1].isupper():
         return False
-    if leaf.endswith("Error") or leaf.endswith("Exception"):
+    if leaf.endswith(("Error", "Exception")):
         return True
-    return any(part in {"error", "errors", "exceptions", "_exceptions"} for part in parts[:-1])
+    return any(
+        part in {"error", "errors", "exceptions", "_exceptions"} for part in parts[:-1]
+    )
 
 
 def _removed_exception_candidate(pack: ContextPack) -> str:
@@ -3284,6 +3818,8 @@ def _reject_dropped_exception_candidate(pack: ContextPack, patched: str) -> None
     A use of the replacement counts when the new leaf appears as a ``Name`` or as
     the last attribute of an ``ast.Attribute`` chain anywhere in the patched file.
     """
+    if apply_mode() != "legacy":
+        return
     candidate = _removed_exception_candidate(pack)
     if not candidate:
         return
@@ -3350,6 +3886,8 @@ def _reject_missing_await(
     Sync callers are not required to insert ``await``. Calls wrapped in
     ``asyncio.run`` / ``create_task`` / ``ensure_future`` count as handled.
     """
+    if apply_mode() != "legacy":
+        return
     async_symbols = {
         str(item.get("symbol") or "").strip()
         for item in pack.candidates
@@ -3364,7 +3902,9 @@ def _reject_missing_await(
         return
     if _async_enclosing(tree, span) is None:
         return
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    parents = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -3373,7 +3913,7 @@ def _reject_missing_await(
             continue
         try:
             callee = ast.unparse(node.func)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S112
             continue
         if not _matches_async_candidate(callee, async_symbols):
             continue
@@ -3402,22 +3942,29 @@ def _matches_async_candidate(callee: str, async_symbols: set[str]) -> bool:
         leaf = name.rsplit(".", 1)[-1]
         if (callee == leaf or callee.endswith("." + leaf)) and leaf:
             # Same method leaf and at least one shared non-leaf path token.
-            tokens = {part for part in re.split(r"[.()]+\s*", name) if part and part != leaf}
+            tokens = {
+                part for part in re.split(r"[.()]+\s*", name) if part and part != leaf
+            }
             if any(token in callee for token in tokens):
                 return True
     return False
 
 
-def _async_enclosing(tree: ast.AST, span: tuple[int, int]) -> ast.AsyncFunctionDef | None:
+def _async_enclosing(
+    tree: ast.AST, span: tuple[int, int]
+) -> ast.AsyncFunctionDef | None:
     found: ast.AsyncFunctionDef | None = None
     for node in ast.walk(tree):
         if not isinstance(node, ast.AsyncFunctionDef):
             continue
         start = node.lineno
         end = node.end_lineno or start
-        if start <= span[0] and span[1] <= end:
-            if found is None or node.lineno >= found.lineno:
-                found = node
+        if (
+            start <= span[0]
+            and span[1] <= end
+            and (found is None or node.lineno >= found.lineno)
+        ):
+            found = node
     return found
 
 
@@ -3429,9 +3976,16 @@ def _call_is_awaited(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
             return False
         if isinstance(parent, ast.Await):
             return True
-        if isinstance(parent, ast.Call) and _asyncio_helper(parent) and cur in list(parent.args):
+        if (
+            isinstance(parent, ast.Call)
+            and _asyncio_helper(parent)
+            and cur in list(parent.args)
+        ):
             return True
-        if isinstance(parent, (ast.Expr, ast.Return, ast.Assign, ast.AnnAssign, ast.FormattedValue)):
+        if isinstance(
+            parent,
+            (ast.Expr, ast.Return, ast.Assign, ast.AnnAssign, ast.FormattedValue),
+        ):
             cur = parent
             continue
         if isinstance(parent, ast.keyword) and parent.value is cur:
@@ -3486,7 +4040,9 @@ def _budget_exhausted_error(previous: str) -> str:
     return f"{prior}\n{budget}"
 
 
-def _new_signatures(config: ApplyConfig, site: ImpactSite, symbols: list[str]) -> dict[str, str]:
+def _new_signatures(
+    config: ApplyConfig, site: ImpactSite, symbols: list[str]
+) -> dict[str, str]:
     """Signatures of ``symbols`` in the new release's own code, when it defines them."""
     if not config.recheck_impact or not any(symbols):
         return {}
@@ -3504,7 +4060,9 @@ def _new_signatures(config: ApplyConfig, site: ImpactSite, symbols: list[str]) -
 
 _MAX_REQUIRES = 2
 # A recheck finding from ``typecheck.argument_breaks``: ``path:line expr: kw= passes ...``.
-_MISMATCH = re.compile(r"^(?P<path>\S+?):\d+ .*?: (?P<kw>\w+)= passes .*? but (?P<owner>[\w.]+) in ")
+_MISMATCH = re.compile(
+    r"^(?P<path>\S+?):\d+ .*?: (?P<kw>\w+)= passes .*? but (?P<owner>[\w.]+) in "
+)
 #: A dict-key finding (see ``dictkeys.render``); it shares the shape above.
 _KEYED = re.compile(r"= passes a dict with keys .*? reads keys: required ")
 
@@ -3519,7 +4077,9 @@ def _type_mismatches(findings: list[str]) -> set[tuple[str, str, str]]:
     return out
 
 
-def _required_parameters(config: ApplyConfig, site: ImpactSite, symbols: list[str]) -> list[str]:
+def _required_parameters(
+    config: ApplyConfig, site: ImpactSite, symbols: list[str]
+) -> list[str]:
     """For new-release callables: required parameters with their annotated types
     (TypedDict structure expanded) and the other names they accept.
 
@@ -3530,7 +4090,10 @@ def _required_parameters(config: ApplyConfig, site: ImpactSite, symbols: list[st
         return []
     try:
         wheel = new_release_wheel(
-            site.dependency, site.to_version, fixtures=config.fixtures, allow_network=config.allow_network
+            site.dependency,
+            site.to_version,
+            fixtures=config.fixtures,
+            allow_network=config.allow_network,
         )
         if wheel is None:
             return []
@@ -3552,7 +4115,10 @@ def _required_parameters(config: ApplyConfig, site: ImpactSite, symbols: list[st
 
 
 def _repo_helpers(
-    config: ApplyConfig, site: ImpactSite, span: tuple[int, int] | None, symbols: list[str]
+    config: ApplyConfig,
+    site: ImpactSite,
+    span: tuple[int, int] | None,
+    symbols: list[str],
 ) -> list[dict]:
     """Repo functions that already return a structured type the new callable requires."""
     symbols = [symbol for symbol in symbols if symbol]
@@ -3560,7 +4126,10 @@ def _repo_helpers(
         return []
     try:
         wheel = new_release_wheel(
-            site.dependency, site.to_version, fixtures=config.fixtures, allow_network=config.allow_network
+            site.dependency,
+            site.to_version,
+            fixtures=config.fixtures,
+            allow_network=config.allow_network,
         )
         if wheel is None:
             return []
@@ -3573,7 +4142,9 @@ def _repo_helpers(
                 continue
             method = method or symbol.rsplit(".", 1)[-1]
             for req in found:
-                same = next((r for r in requirements if r["param"] == req["param"]), None)
+                same = next(
+                    (r for r in requirements if r["param"] == req["param"]), None
+                )
                 if same is None:
                     requirements.append(dict(req))
                 else:
@@ -3589,19 +4160,35 @@ def _constant_values(config: ApplyConfig, site: ImpactSite) -> dict[str, str]:
 
     A removed constant otherwise reaches the prompt as a bare name; its old
     value is what a faithful inline replacement has to reproduce."""
+    if apply_mode() != "legacy":
+        return {}
     if not config.recheck_impact or not site.symbol or not site.from_version:
         return {}
     try:
         old_wheel = new_release_wheel(
-            site.dependency, site.from_version, fixtures=config.fixtures, allow_network=config.allow_network
+            site.dependency,
+            site.from_version,
+            fixtures=config.fixtures,
+            allow_network=config.allow_network,
         )
-        old = literal_value(_modules(str(old_wheel)), site.symbol) if old_wheel is not None else ""
+        old = (
+            literal_value(_modules(str(old_wheel)), site.symbol)
+            if old_wheel is not None
+            else ""
+        )
         if not old:
             return {}
         new_wheel = new_release_wheel(
-            site.dependency, site.to_version, fixtures=config.fixtures, allow_network=config.allow_network
+            site.dependency,
+            site.to_version,
+            fixtures=config.fixtures,
+            allow_network=config.allow_network,
         )
-        new = literal_value(_modules(str(new_wheel)), site.symbol) if new_wheel is not None else ""
+        new = (
+            literal_value(_modules(str(new_wheel)), site.symbol)
+            if new_wheel is not None
+            else ""
+        )
     except Exception:  # noqa: BLE001 — extra context only; never blocks a fix
         return {}
     if new == old:
@@ -3621,7 +4208,9 @@ def _run_tests(
         prefix="conduit-apply-", dir=str(scratch_temp_parent(config.root))
     ) as tmp:
         scratch = Path(tmp) / "tree"
-        shutil.copytree(config.root, scratch, ignore=shutil.ignore_patterns(*_SCRATCH_IGNORE))
+        shutil.copytree(
+            config.root, scratch, ignore=shutil.ignore_patterns(*_SCRATCH_IGNORE)
+        )
         target = scratch / site.path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(patched, encoding="utf-8")
