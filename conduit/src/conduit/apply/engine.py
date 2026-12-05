@@ -58,12 +58,8 @@ from conduit.apply.splice import (
     unified_diff_for,
 )
 from conduit.apply.signatures import _modules, literal_value, new_release_wheel, signatures_for
-from conduit.apply.testmap import (
-    LineHitMap,
-    changed_line_numbers,
-    importing_test_files,
-    module_names_for_paths,
-)
+from conduit.apply.selection import IterationTests, select_iteration_tests
+from conduit.apply.testmap import LineHitMap, changed_line_numbers
 from conduit.apply.testrun import (
     Baseline,
     command_could_not_run,
@@ -73,7 +69,6 @@ from conduit.apply.testrun import (
     isolate_pytest,
     judge,
     run_tests,
-    select_pytest,
 )
 from conduit.apply.change_why import caught, caught_keys, change_why
 from conduit.apply.dropped import (
@@ -187,10 +182,23 @@ class ApplyReport:
     status: str = ""
     #: How the last non-final ``_check`` chose tests: ``full`` or ``targeted``.
     test_scope: str = ""
+    test_targets: list[str] = field(default_factory=list)
+    test_select_why: str = ""
 
     @property
     def preexisting_note(self) -> str:
         return describe_preexisting(self.preexisting or [])
+
+    def selection_note(self) -> str:
+        selection = IterationTests(
+            command="targeted" if self.test_scope == "targeted" else None,
+            targets=list(self.test_targets),
+            reason=self.test_scope[5:-1]
+            if self.test_scope.startswith("full(") and self.test_scope.endswith(")")
+            else (self.test_select_why or self.test_scope or "full"),
+            why=self.test_select_why,
+        )
+        return selection.feedback_note()
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -207,6 +215,10 @@ class ApplyReport:
             data["timed_out"] = True
         if self.test_scope:
             data["test_scope"] = self.test_scope
+        if self.test_targets:
+            data["test_targets"] = list(self.test_targets)
+        if self.test_select_why:
+            data["test_select_why"] = self.test_select_why
         if self.model_calls:
             data["model_calls"] = [dict(item) for item in self.model_calls]
         if self.preexisting is not None:
@@ -427,7 +439,7 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 site = sink["site"]
                 _rebuild(scratch, originals, accepted, texts_of, site.path)
                 moved = _relocate(scratch, site, texts_of[key])
-                note = trim_test_feedback(output)
+                note = trim_test_feedback(output, selection_note=report.selection_note())
                 retry_sink: dict[str, Any] = {"site": site}
                 result = None
                 used = report.results[slots[key]].attempts
@@ -615,18 +627,29 @@ def _line_hits(config: ApplyConfig) -> LineHitMap:
     return config.baseline.line_hits
 
 
-def _targeted_command(
+def _requested_tests(accepted: dict[int, dict[str, Any]]) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for sink in accepted.values():
+        edit = sink.get("edit")
+        tests = getattr(edit, "tests", ()) if edit is not None else ()
+        for item in tests or ():
+            text = str(item or "").strip()
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            found.append(text)
+    return found
+
+
+def _targeted_selection(
     config: ApplyConfig,
     scratch: Path,
     accepted: dict[int, dict[str, Any]],
     originals: dict[str, str],
-) -> tuple[str | None, str]:
-    """Narrowed pytest command for retry loops, or ``(None, reason)`` to use full."""
+) -> IterationTests:
     if not config.targeted_tests:
-        return None, "disabled"
-    cov = _line_hits(config)
-    if not cov.collected and not cov.lines:
-        return None, "map-missing"
+        return IterationTests(None, [], "disabled", why="disabled")
     changes: dict[str, set[int]] = {}
     for sink in accepted.values():
         site = sink["site"]
@@ -635,17 +658,30 @@ def _targeted_command(
         linenos = changed_line_numbers(before, after)
         if linenos:
             changes.setdefault(site.path.replace("\\", "/"), set()).update(linenos)
-    nodes = cov.tests_for_changes(changes)
-    modules = module_names_for_paths(set(changes))
-    for prefix in importing_test_files(scratch, modules):
-        if prefix not in nodes and not any(n.startswith(prefix) for n in nodes):
-            nodes.append(prefix)
-    if not nodes:
-        return None, "no-matching-tests"
-    narrowed = select_pytest(config.test_cmd or "", nodes)
-    if not narrowed:
-        return None, "not-pytest"
-    return narrowed, "targeted"
+        else:
+            changes.setdefault(site.path.replace("\\", "/"), set())
+    known = set(config.baseline.outcomes) if config.baseline is not None else None
+    return select_iteration_tests(
+        config.test_cmd or "",
+        scratch,
+        changed_lines=changes,
+        line_hits=_line_hits(config),
+        changed_paths=set(changes),
+        requested=_requested_tests(accepted),
+        known_nodes=known,
+    )
+
+
+def _targeted_command(
+    config: ApplyConfig,
+    scratch: Path,
+    accepted: dict[int, dict[str, Any]],
+    originals: dict[str, str],
+) -> tuple[str | None, str]:
+    selection = _targeted_selection(config, scratch, accepted, originals)
+    if selection.command:
+        return selection.command, "targeted"
+    return None, selection.reason or "no-matching-tests"
 
 
 def _check(
@@ -675,15 +711,22 @@ def _check(
     env = dict(os.environ)
     command = config.test_cmd or ""
     scope = "full"
+    selection: IterationTests | None = None
     if not final and accepted is not None and originals is not None:
-        narrowed, reason = _targeted_command(config, scratch, accepted, originals)
-        if narrowed:
-            command = narrowed
+        selection = _targeted_selection(config, scratch, accepted, originals)
+        if selection.command:
+            command = selection.command
             scope = "targeted"
         else:
-            scope = f"full({reason})"
+            scope = selection.scope
     if not final:
         report.test_scope = scope
+        if selection is not None:
+            report.test_targets = list(selection.targets)
+            report.test_select_why = selection.why or selection.reason
+        else:
+            report.test_targets = []
+            report.test_select_why = ""
     if config.baseline is None:
         ok, output, code = _run_cmd(command, scratch, env)
         report.missing = []
@@ -818,7 +861,7 @@ def _drop_sites(
     failure: str,
 ) -> None:
     """Take these rewrites back out. A site already held back keeps that reason."""
-    note = trim_test_feedback(failure)
+    note = trim_test_feedback(failure, selection_note=report.selection_note())
     for key in keys:
         sink = accepted.pop(key, None)
         if sink is None:
@@ -1371,7 +1414,12 @@ def _clamp_import_site_edit(pack: ContextPack, edit: ModelEdit, config: ApplyCon
     if whole_file:
         # Whole-file answer: do not also rewrite calls via line_edits.
         kept_edits = ()
-    return ModelEdit(function_source=clamped, new_imports=edit.new_imports, line_edits=kept_edits)
+    return ModelEdit(
+        function_source=clamped,
+        new_imports=edit.new_imports,
+        line_edits=kept_edits,
+        tests=edit.tests,
+    )
 
 
 def _has_non_import_stmts(function_source: str) -> bool:

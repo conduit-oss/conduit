@@ -260,6 +260,9 @@ def run_tests(command: str, cwd: Path, env: dict[str, str] | None = None) -> Tes
 
 
 _OPTION_TAKES_VALUE = {"-p", "-o", "-k", "-m", "-c", "-W", "--override-ini", "-n"}
+_JS_EXTS = (".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs")
+_JS_BINARIES = frozenset({"jest", "vitest", "mocha"})
+_PKG_MANAGERS = frozenset({"npm", "npx", "yarn", "pnpm"})
 
 
 def isolate_pytest(command: str, node: str) -> str | None:
@@ -299,6 +302,68 @@ def select_pytest(command: str, nodes: list[str]) -> str | None:
     if not any("pytest" in part for part in prefix):
         return None
     return shlex.join([*prefix, *cleaned])
+
+
+def _js_file_targets(targets: list[str]) -> list[str]:
+    files: list[str] = []
+    seen: set[str] = set()
+    for target in targets:
+        if not target:
+            continue
+        path = target.split("::", 1)[0].rstrip(":").replace("\\", "/")
+        if not path or path in seen:
+            continue
+        if path.endswith(_JS_EXTS):
+            seen.add(path)
+            files.append(path)
+    return files
+
+
+def _js_runner_kind(parts: list[str]) -> str | None:
+    for index, part in enumerate(parts):
+        base = part.rsplit("/", 1)[-1]
+        if base in _JS_BINARIES:
+            return base
+        if base not in _PKG_MANAGERS:
+            continue
+        rest = parts[index + 1 :]
+        if not rest:
+            continue
+        if rest[0] in _JS_BINARIES:
+            return rest[0]
+        if rest[0] == "test":
+            return "pkg-test"
+        if rest[0] == "run" and len(rest) > 1 and rest[1] == "test":
+            return "pkg-test"
+    return None
+
+
+def _select_js(command: str, files: list[str]) -> str | None:
+    if not files:
+        return None
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return None
+    kind = _js_runner_kind(parts)
+    if kind is None:
+        return None
+    if "--" in parts:
+        at = parts.index("--")
+        return shlex.join([*parts[: at + 1], *parts[at + 1 :], *files])
+    if kind == "pkg-test":
+        return shlex.join([*parts, "--", *files])
+    return shlex.join([*parts, *files])
+
+
+def select_tests(command: str, targets: list[str]) -> str | None:
+    cleaned = [target for target in targets if target]
+    if not cleaned or not (command or "").strip():
+        return None
+    narrowed = select_pytest(command, cleaned)
+    if narrowed:
+        return narrowed
+    return _select_js(command, _js_file_targets(cleaned))
 
 
 def judge(run: TestRun, baseline: Baseline | None) -> Verdict:

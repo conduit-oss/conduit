@@ -24,6 +24,18 @@ class ModelEdit:
     #: function that still use a name the change removes. ``old`` is filled in
     #: by ``resolve_line_edits`` so a later rebuild finds the line by its text.
     line_edits: tuple[tuple[int, str, str], ...] = ()
+    tests: tuple[str, ...] = ()
+
+
+def _parse_tests_field(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        item = value.strip()
+        return (item,) if item else ()
+    if isinstance(value, list):
+        return tuple(str(item).strip() for item in value if str(item).strip())
+    raise PatchError("tests must be a list of strings or a string")
 
 
 def parse_model_edit(text: str) -> ModelEdit:
@@ -53,8 +65,12 @@ def parse_model_edit(text: str) -> ModelEdit:
             if not isinstance(item, dict) or not str(item.get("line", "")).strip().isdigit():
                 raise PatchError('line_edits items must be {"line": N, "new": "<the full new line>"}')
             edits.append((int(str(item["line"]).strip()), "", str(item.get("new", ""))))
+        tests = _parse_tests_field(data.get("tests"))
         return ModelEdit(
-            function_source=str(data["function_source"]), new_imports=import_lines, line_edits=tuple(edits)
+            function_source=str(data["function_source"]),
+            new_imports=import_lines,
+            line_edits=tuple(edits),
+            tests=tests,
         )
 
     blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", raw, re.DOTALL | re.IGNORECASE)
@@ -126,7 +142,7 @@ def resolve_line_edits(pack: ContextPack, edit: ModelEdit) -> ModelEdit:
         if "\n" in new.strip("\n") or not new.strip():
             raise PatchError(f"line_edits line {line}: give one full replacement line")
         resolved.append((line, lines[line - 1], new.strip("\n")))
-    return ModelEdit(edit.function_source, edit.new_imports, tuple(resolved))
+    return ModelEdit(edit.function_source, edit.new_imports, tuple(resolved), edit.tests)
 
 
 def _apply_line_edits(lines: list[str], edits: tuple[tuple[int, str, str], ...], skip: tuple[int, int]) -> list[str]:
