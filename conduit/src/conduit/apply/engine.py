@@ -187,6 +187,7 @@ class ApplyReport:
     status: str = ""
     #: How the last non-final ``_check`` chose tests: ``full`` or ``targeted``.
     test_scope: str = ""
+    final_outcomes: dict[str, str] = field(default_factory=dict)
 
     @property
     def preexisting_note(self) -> str:
@@ -539,6 +540,20 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                     unproven = f"{unproven} {note}"
                 report.results[slots[key]] = replace(done, status=SiteStatus.FIXED_NOT_COVERED, why=unproven)
                 continue
+            if not _covering_test_passed(
+                config, scratch, originals, accepted[key], report.final_outcomes
+            ):
+                missed = (
+                    "No covering test passed in the final full suite, so this fix is unproven."
+                )
+                if why and why not in missed:
+                    missed = f"{missed} The change: {why}"
+                if note and note not in missed:
+                    missed = f"{missed} {note}"
+                report.results[slots[key]] = replace(
+                    done, status=SiteStatus.FIXED_NOT_COVERED, why=missed
+                )
+                continue
             if note and note not in why:
                 why = f"{why} {note}".strip()
             report.results[slots[key]] = replace(done, status=SiteStatus.FIXED_VERIFIED, why=why)
@@ -684,19 +699,31 @@ def _check(
             scope = f"full({reason})"
     if not final:
         report.test_scope = scope
+    rewritten: set[str] = set()
+    if accepted is not None and originals is not None:
+        for sink in accepted.values():
+            path = sink["site"].path.replace("\\", "/")
+            before = originals.get(sink["site"].path, "")
+            after = _read(scratch / sink["site"].path)
+            if after != before:
+                rewritten.add(path)
     if config.baseline is None:
         ok, output, code = _run_cmd(command, scratch, env)
         report.missing = []
+        if final:
+            report.final_outcomes = {}
         if _mark_suite_blocked(report, output, code):
             return False, output
     else:
         run = run_tests(command, scratch, env)
+        if final and not scope.startswith("targeted"):
+            report.final_outcomes = dict(run.outcomes)
         if _mark_suite_blocked(report, run.output, run.exit_code):
             report.preexisting = []
             return False, run.output
         # Targeted runs are incomplete vs the baseline; judge only new failures
         # among the tests that actually ran (ignore "missing" from the full map).
-        verdict = judge(run, config.baseline)
+        verdict = judge(run, config.baseline, rewritten=rewritten)
         report.preexisting = verdict.preexisting
         if scope.startswith("targeted"):
             report.missing = []
@@ -1018,6 +1045,30 @@ def _uncovered_why(record: LineRecord | None, path: str, original: str, block: s
         reason += " (Another tracer replaced Conduit's line recorder during the run, so some lines that ran may be missing.)"
     why = " ".join((why or "").split())
     return f"{reason} The change: {why}" if why else reason
+
+
+def _covering_test_passed(
+    config: ApplyConfig,
+    scratch: Path,
+    originals: dict[str, str],
+    sink: dict[str, Any],
+    outcomes: dict[str, str],
+) -> bool:
+    cov = _line_hits(config)
+    if not cov.collected and not cov.lines:
+        return True
+    site = sink["site"]
+    before = originals.get(site.path, "")
+    after = _read(scratch / site.path)
+    linenos = changed_line_numbers(before, after)
+    if not linenos:
+        return True
+    covering = cov.tests_for_lines(site.path.replace("\\", "/"), set(linenos))
+    if not covering:
+        return True
+    if not outcomes:
+        return False
+    return any(outcomes.get(node) == "passed" for node in covering)
 
 
 def _rebuild(scratch: Path, originals: dict[str, str], accepted: dict[int, dict[str, Any]], texts: dict[int, str], path: str) -> None:
