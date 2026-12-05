@@ -22,6 +22,8 @@ class ApiChange:
     aliases: tuple[str, ...] = ()
     #: Public attribute names of the new return type (``response_shape`` only).
     attributes: tuple[str, ...] = ()
+    #: True when the new return type still supports ``obj[key]`` (``response_shape``).
+    subscriptable: bool = False
 
 
 @dataclass(frozen=True)

@@ -348,7 +348,12 @@ def test_complete_original_still_flags_index(tmp_path: Path):
         old="list",
     )
     found = remaining_breaks(
-        root, site, _COMPLETE_ORIGINAL, span=(3, 5), fixtures=fixtures, allow_network=False
+        root,
+        site,
+        _COMPLETE_ORIGINAL,
+        span=(3, 5),
+        fixtures=fixtures,
+        allow_network=False,
     )
     assert _response_shape_texts(found), found
 
@@ -475,6 +480,154 @@ def test_list_wrong_attr_still_breaks(tmp_path: Path):
     assert found, found
 
 
+# --- plain object without __getitem__: key access breaks; attr rewrite clears ---
+
+
+def _write_acmesdk_wheel(path: Path, version: str, files: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(
+            f"acmesdk-{version}.dist-info/METADATA",
+            f"Metadata-Version: 2.1\nName: acmesdk\nVersion: {version}\n",
+        )
+        archive.writestr(
+            f"acmesdk-{version}.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: conduit-fixtures\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        archive.writestr(f"acmesdk-{version}.dist-info/top_level.txt", "acmesdk\n")
+        for name, body in files.items():
+            archive.writestr(name, textwrap.dedent(body).lstrip())
+
+
+def _plain_obj_fixtures(tmp_path: Path) -> Path:
+    fixtures = tmp_path / "plain-obj-fixtures"
+    wheels = fixtures / "wheels"
+    _write_acmesdk_wheel(
+        wheels / "acmesdk-1.0-py3-none-any.whl",
+        "1.0",
+        {
+            "acmesdk/__init__.py": """
+            class Client:
+                def get(self):
+                    return {"name": "x"}
+            """,
+        },
+    )
+    _write_acmesdk_wheel(
+        wheels / "acmesdk-2.0-py3-none-any.whl",
+        "2.0",
+        {
+            "acmesdk/__init__.py": """
+            class Obj:
+                def __init__(self, name):
+                    self.name = name
+
+            class Client:
+                def get(self):
+                    return Obj("x")
+            """,
+        },
+    )
+    (fixtures / "index.json").write_text(
+        json.dumps(
+            {
+                "packages": {
+                    "acmesdk": {
+                        "from": "1.0",
+                        "to": "2.0",
+                        "wheels": {
+                            "1.0": "wheels/acmesdk-1.0-py3-none-any.whl",
+                            "2.0": "wheels/acmesdk-2.0-py3-none-any.whl",
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return fixtures
+
+
+_PLAIN_ORIGINAL = _norm(
+    """
+    from acmesdk import Client
+
+    def read():
+        r = Client().get()
+        return r["name"]
+    """
+)
+
+_PLAIN_FIXED = _norm(
+    """
+    from acmesdk import Client
+
+    def read():
+        r = Client().get()
+        return r.name
+    """
+)
+
+_PLAIN_CHANGE = (
+    "Client.get return changed from a dict-like object to a typed object "
+    "(attributes: name)"
+)
+
+
+def test_plain_obj_key_access_still_flags(tmp_path: Path):
+    fixtures = _plain_obj_fixtures(tmp_path)
+    root = tmp_path / "plain-app"
+    root.mkdir()
+    (root / "app.py").write_text(_PLAIN_ORIGINAL, encoding="utf-8")
+    (root / "requirements.txt").write_text("acmesdk==1.0\n", encoding="utf-8")
+    site = ImpactSite(
+        path="app.py",
+        line=5,
+        expr='r["name"]',
+        dependency="acmesdk",
+        from_version="1.0",
+        to_version="2.0",
+        change=_PLAIN_CHANGE,
+        confidence="medium",
+        source="wheel",
+        kind="response_shape",
+        symbol="acmesdk.Client.get",
+        old_signature="dict",
+        new_signature="object",
+    )
+    found = remaining_breaks(
+        root, site, _PLAIN_ORIGINAL, span=(3, 5), fixtures=fixtures, allow_network=False
+    )
+    assert _response_shape_texts(found), found
+
+
+def test_plain_obj_attr_rewrite_clears_recheck(tmp_path: Path):
+    fixtures = _plain_obj_fixtures(tmp_path)
+    root = tmp_path / "plain-app-fixed"
+    root.mkdir()
+    (root / "app.py").write_text(_PLAIN_ORIGINAL, encoding="utf-8")
+    (root / "requirements.txt").write_text("acmesdk==1.0\n", encoding="utf-8")
+    site = ImpactSite(
+        path="app.py",
+        line=5,
+        expr='r["name"]',
+        dependency="acmesdk",
+        from_version="1.0",
+        to_version="2.0",
+        change=_PLAIN_CHANGE,
+        confidence="medium",
+        source="wheel",
+        kind="response_shape",
+        symbol="acmesdk.Client.get",
+        old_signature="dict",
+        new_signature="object",
+    )
+    found = remaining_breaks(
+        root, site, _PLAIN_FIXED, span=(3, 5), fixtures=fixtures, allow_network=False
+    )
+    assert found == [], found
+
+
 # --- empty attributes policy + bracket-first still flagged ---
 
 
@@ -512,7 +665,25 @@ def _shape(old: str, attributes: tuple[str, ...] = ()) -> ApiChange:
 
 def test_bracket_first_still_flagged_with_known_attrs():
     assert _container_response_use(_chain(("[0]",)), _shape("list", ("items", "table")))
-    assert _container_response_use(_chain(('["data"]',)), _shape("dict", ("data", "total")))
+    assert _container_response_use(
+        _chain(('["data"]',)), _shape("dict", ("data", "total"))
+    )
+
+
+def test_bracket_not_flagged_when_new_type_is_subscriptable():
+    change = ApiChange(
+        kind="response_shape",
+        symbol="acmesdk.Client.get",
+        old="dict",
+        new="object",
+        detail="Client.get return changed",
+        confidence="medium",
+        source="wheel",
+        attributes=("name",),
+        subscriptable=True,
+    )
+    assert not _container_response_use(_chain(('["name"]',)), change)
+    assert not _container_response_use(_chain((".name",)), change)
 
 
 def test_known_good_attr_first_is_not_container_use():
@@ -525,8 +696,12 @@ def test_known_good_attr_first_is_not_container_use():
 
 
 def test_known_bad_attr_first_is_still_container_use():
-    assert _container_response_use(_chain((".rows[0]",)), _shape("list", ("items", "table")))
-    assert _container_response_use(_chain((".results",)), _shape("dict", ("data", "total")))
+    assert _container_response_use(
+        _chain((".rows[0]",)), _shape("list", ("items", "table"))
+    )
+    assert _container_response_use(
+        _chain((".results",)), _shape("dict", ("data", "total"))
+    )
 
 
 def test_empty_attrs_list_old_attr_first_clears():
@@ -558,7 +733,12 @@ def test_apply_accepts_query_items_rewrite_on_first_attempt(tmp_path: Path):
                 "old": "list",
                 "new": "object",
                 "sites": [
-                    {"path": "app.py", "line": 5, "expr": "rows[0]", "confidence": "high"},
+                    {
+                        "path": "app.py",
+                        "line": 5,
+                        "expr": "rows[0]",
+                        "confidence": "high",
+                    },
                 ],
             }
         ],
