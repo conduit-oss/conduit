@@ -11,13 +11,17 @@ from typing import TYPE_CHECKING
 from conduit.deps.manifests import read_installed, read_text_lenient
 from conduit.feeds.versions import is_newer, parse_version
 from conduit.impact.api import diff_wheels, public_identifiers
-from conduit.impact.service_model import diff_service_models
-from conduit.impact.shipped_specs import diff_shipped_specs
 from conduit.impact.intersect import intersect
 from conduit.impact.model import ApiChange, Impact, SiteHit
 from conduit.impact.notes import changes_from_notes
-from conduit.impact.openapi_rest import PUBLIC_SPEC_URLS, diff_openapi, split_http_target
+from conduit.impact.openapi_rest import (
+    PUBLIC_SPEC_URLS,
+    diff_openapi,
+    split_http_target,
+)
 from conduit.impact.openapi_sources import resolve_spec_pair
+from conduit.impact.service_model import diff_service_models
+from conduit.impact.shipped_specs import diff_shipped_specs
 from conduit.impact.versions import (
     lowest_on_pypi,
     pypi_latest,
@@ -26,8 +30,8 @@ from conduit.impact.versions import (
     wheel_backed_version,
 )
 from conduit.impact.webhook_schema import diff_webhook_schemas
-from conduit.outside_in.specs import evidence_spec, normalize_dist
 from conduit.outside_in.model import Chain, ServiceMap
+from conduit.outside_in.specs import evidence_spec, normalize_dist
 
 if TYPE_CHECKING:
     from conduit.feeds.model import FeedHit
@@ -35,7 +39,7 @@ if TYPE_CHECKING:
 
 #: Cache of resolved wheel/surface diffs for one apply run.
 #: Key: ``(dependency, from_version, to_version, fixtures dir)``.
-_RELEASE_DIFF_CACHE: dict[tuple[str, str, str, str], "ReleaseDiff"] = {}
+_RELEASE_DIFF_CACHE: dict[tuple[str, str, str, str], ReleaseDiff] = {}
 
 
 def clear_release_diff_cache() -> None:
@@ -65,7 +69,7 @@ class ReleaseDiff:
     package: str
     from_version: str
     to_version: str
-    changes: "_ChangeList"
+    changes: _ChangeList
     compared: bool
     note: str
 
@@ -167,7 +171,9 @@ def collect_impacts(
             allow_network=allow_network,
             skip_versioned=bool(version_note),
             explicit=explicit,
-            use_cache=use_diff_cache and explicit and bool(resolved_from and resolved_to),
+            use_cache=use_diff_cache
+            and explicit
+            and bool(resolved_from and resolved_to),
         )
         for line in (prepared.note or "").splitlines():
             if line and line not in notes:
@@ -243,7 +249,9 @@ def scan_impacts(
     chains = _chains_for_scan(service_map, only_paths)
     import_chains = _import_chains_for_scan(service_map, only_paths)
     impacts: list[Impact] = []
-    version_changes = [item for item in changes if item.source != "webhook" and not _is_rest(item)]
+    version_changes = [
+        item for item in changes if item.source != "webhook" and not _is_rest(item)
+    ]
     webhook_changes = [item for item in changes if item.source == "webhook"]
     rest_changes = [item for item in changes if _is_rest(item)]
     if not resolved_to or resolved_to == resolved_from:
@@ -380,7 +388,7 @@ def _targets(
         package = chain.package or chain.service
         if not package or package.lower() in seen:
             continue
-        if wanted and wanted not in {package.lower(), chain.service.lower()}:
+        if wanted and wanted not in {package.lower(), chain.service.lower()}:  # noqa: SIM102
             if wanted_spec is None or wanted_spec.package.lower() != package.lower():
                 continue
         seen.add(package.lower())
@@ -408,7 +416,11 @@ def _should_run(
     if explicit:
         return True
     for hit in hits:
-        if hit.package.lower() == package.lower() and hit.change == "version" and hit.to_version:
+        if (
+            hit.package.lower() == package.lower()
+            and hit.change == "version"
+            and hit.to_version
+        ):
             return True
     if entry.get("webhook"):
         return True
@@ -432,7 +444,9 @@ def _versions(
     note = ""
     chosen = (from_override or "").strip()
     if not chosen:
-        chosen, reason = resolve_client_version(root, package, allow_network=allow_network)
+        chosen, reason = resolve_client_version(
+            root, package, allow_network=allow_network
+        )
         if not chosen:
             pinned = pins.get(package.lower(), "")
             if pinned and _exact_looking(pinned):
@@ -454,19 +468,24 @@ def _versions(
         if not resolved_to and explicit and allow_network and chosen:
             try:
                 resolved_to = pypi_latest(package)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 resolved_to = ""
             if not resolved_to:
-                note = note or f"not compared: could not read the latest {package} version from PyPI"
+                note = (
+                    note
+                    or f"not compared: could not read the latest {package} version from PyPI"
+                )
         if allow_network and resolved_to:
             try:
                 backed = wheel_backed_version(package, resolved_to)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 backed = ""
             if backed and not _same_version(backed, resolved_to):
                 resolved_to = backed
         elif not allow_network:
-            recorded_wheels = entry.get("wheels") if isinstance(entry.get("wheels"), dict) else {}
+            recorded_wheels = (
+                entry.get("wheels") if isinstance(entry.get("wheels"), dict) else {}
+            )
             recorded_to = str(entry.get("to") or "")
             if resolved_to not in recorded_wheels and recorded_to in recorded_wheels:
                 resolved_to = recorded_to
@@ -484,16 +503,19 @@ def _versions(
         if floor_spec:
             try:
                 floor = lowest_on_pypi(package, floor_spec)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 floor = ""
             if floor and not _same_version(floor, chosen):
                 chosen = floor
     webhook_only = bool(entry.get("webhook")) and not _needs_library_version(entry)
     if chosen and note == NO_PIN_NOTE:
         note = ""
-    if not chosen and webhook_only:
-        note = ""
-    elif not chosen and not (explicit or _needs_library_version(entry)):
+    if (
+        not chosen
+        and webhook_only
+        or not chosen
+        and not (explicit or _needs_library_version(entry))
+    ):
         note = ""
     elif not chosen:
         note = note or NO_PIN_NOTE
@@ -511,11 +533,15 @@ def _same_version(left: str, right: str) -> bool:
 
 def _exact_looking(value: str) -> bool:
     token = (value or "").strip()
-    return bool(token) and not any(op in token for op in (">", "<", "!", "~", "^", ",", "*"))
+    return bool(token) and not any(
+        op in token for op in (">", "<", "!", "~", "^", ",", "*")
+    )
 
 
 def _needs_library_version(entry: dict) -> bool:
-    return bool(entry.get("wheels") or entry.get("service_model") or entry.get("changelog"))
+    return bool(
+        entry.get("wheels") or entry.get("service_model") or entry.get("changelog")
+    )
 
 
 def _newer(latest: str, current: str) -> bool:
@@ -548,14 +574,23 @@ def _changes_for(
     note = ""
     wheel_compared = False
     if fixtures is None and not allow_network:
-        if explicit and not skip_versioned and not _has_webhook(service_map, service_id, package):
+        if (
+            explicit
+            and not skip_versioned
+            and not _has_webhook(service_map, service_id, package)
+        ):
             note = _missing_surface_note(from_version, to_version)
         return changes, compared, note
     recorded_from = str(entry.get("from") or "")
     wheels = entry.get("wheels") if isinstance(entry.get("wheels"), dict) else {}
     old_wheel: Path | None = None
     new_wheel: Path | None = None
-    if not skip_versioned and from_version and to_version and from_version != to_version:
+    if (
+        not skip_versioned
+        and from_version
+        and to_version
+        and from_version != to_version
+    ):
         if wheels or allow_network:
             old_wheel = _artifact(fixtures, wheels.get(from_version))
             new_wheel = _artifact(fixtures, wheels.get(to_version))
@@ -577,14 +612,22 @@ def _changes_for(
                 changes.return_classes = getattr(wheel_diff, "return_classes", {}) or {}
                 changes.methods = getattr(wheel_diff, "methods", {}) or {}
                 changes.surviving = getattr(wheel_diff, "surviving", set()) or set()
-                changes.added_signatures = getattr(wheel_diff, "added_signatures", {}) or {}
+                changes.added_signatures = (
+                    getattr(wheel_diff, "added_signatures", {}) or {}
+                )
                 changes.added_params = getattr(wheel_diff, "added_params", {}) or {}
                 changes.before_params = getattr(wheel_diff, "before_params", {}) or {}
                 changes.stub_hints = getattr(wheel_diff, "stub_hints", {}) or {}
-                changes.old_return_kinds = getattr(wheel_diff, "old_return_kinds", {}) or {}
-                changes.new_return_kinds = getattr(wheel_diff, "new_return_kinds", {}) or {}
+                changes.old_return_kinds = (
+                    getattr(wheel_diff, "old_return_kinds", {}) or {}
+                )
+                changes.new_return_kinds = (
+                    getattr(wheel_diff, "new_return_kinds", {}) or {}
+                )
                 changes.return_attrs = getattr(wheel_diff, "return_attrs", {}) or {}
-                changes.gone_modules = getattr(wheel_diff, "gone_modules", set()) or set()
+                changes.gone_modules = (
+                    getattr(wheel_diff, "gone_modules", set()) or set()
+                )
                 compared = True
                 wheel_compared = True
                 spec_changes, spec_compared, spec_note = diff_shipped_specs(
@@ -601,7 +644,9 @@ def _changes_for(
                 if spec_note:
                     note = f"{note}\n{spec_note}" if note else spec_note
             elif wheels:
-                note = _missing_surface_note(from_version, to_version, old_missing=old_wheel is None)
+                note = _missing_surface_note(
+                    from_version, to_version, old_missing=old_wheel is None
+                )
             elif allow_network:
                 note = _unfetched_wheel_note(
                     package,
@@ -610,15 +655,23 @@ def _changes_for(
                     old_missing=old_wheel is None,
                     new_missing=new_wheel is None,
                 )
-        service_model = entry.get("service_model") if isinstance(entry.get("service_model"), dict) else {}
+        service_model = (
+            entry.get("service_model")
+            if isinstance(entry.get("service_model"), dict)
+            else {}
+        )
         old_model = _artifact(fixtures, service_model.get("from"))
         new_model = _artifact(fixtures, service_model.get("to"))
         if old_model is not None and new_model is not None:
             if recorded_from and from_version != recorded_from:
-                note = note or _missing_surface_note(from_version, to_version, old_missing=True)
+                note = note or _missing_surface_note(
+                    from_version, to_version, old_missing=True
+                )
             else:
                 service = str(service_model.get("service") or "s3")
-                changes.extend(diff_service_models(old_model, new_model, service=service))
+                changes.extend(
+                    diff_service_models(old_model, new_model, service=service)
+                )
                 compared = True
         changelog = _artifact(fixtures, entry.get("changelog"))
         if changelog is not None and not note:
@@ -645,14 +698,20 @@ def _changes_for(
                         ]
                     changes.extend(noted)
                     compared = True
-    elif not skip_versioned and explicit and (wheels or entry.get("service_model") or entry.get("changelog")):
+    elif (
+        not skip_versioned
+        and explicit
+        and (wheels or entry.get("service_model") or entry.get("changelog"))
+    ):
         note = _missing_surface_note(from_version, to_version)
     if _has_webhook(service_map, service_id, package):
         hook = entry.get("webhook") if isinstance(entry.get("webhook"), dict) else {}
         old_schema = _artifact(fixtures, hook.get("from"))
         new_schema = _artifact(fixtures, hook.get("to"))
         if old_schema is not None and new_schema is not None:
-            changes.extend(diff_webhook_schemas(old_schema, new_schema, provider=service_id))
+            changes.extend(
+                diff_webhook_schemas(old_schema, new_schema, provider=service_id)
+            )
             compared = True
         elif fixtures is None and allow_network:
             hook_note = f"not compared: no versioned webhook schema for {package} could be fetched"
@@ -734,6 +793,11 @@ def _with_candidates(
     new_kinds = new_return_kinds or {}
     attrs_map = return_attrs or {}
     gone = gone_modules or set()
+    sibling_destinations = tuple(
+        item.new
+        for item in impacts
+        if item.kind in {"renamed", "moved"} and (item.new or "").strip()
+    )
     out: list[Impact] = []
     for item in impacts:
         if not needs_replacement_candidates(kind=item.kind, new=item.new):
@@ -759,6 +823,9 @@ def _with_candidates(
             added_params=added_params,
             old_params=old_params,
             hint_names=hints.get(item.symbol) or hints.get(item.old) or (),
+            old_return_kind=_lookup_kind(removed, old_kinds),
+            new_return_kinds=new_kinds,
+            sibling_destinations=sibling_destinations,
         )
         note = _return_shape_for_candidate(
             item.symbol or item.old,
@@ -771,7 +838,9 @@ def _with_candidates(
             top = dict(cands[0])
             top["return_shape"] = dict(note)
             cands = [top, *cands[1:]]
-        out.append(replace(item, candidates=tuple(cands), return_shape=dict(note or {})))
+        out.append(
+            replace(item, candidates=tuple(cands), return_shape=dict(note or {}))
+        )
     return out
 
 
@@ -820,14 +889,21 @@ def _lookup_kind(symbol: str, kinds: dict[str, str]) -> str:
     if compact in kinds:
         return kinds[compact]
     leaf = symbol.rsplit(".", 1)[-1]
-    matches = [kind for name, kind in kinds.items() if name == leaf or name.endswith("." + leaf)]
+    matches = [
+        kind
+        for name, kind in kinds.items()
+        if name == leaf or name.endswith("." + leaf)
+    ]
     if len(matches) == 1:
         return matches[0]
     return ""
 
 
 def _is_rest(change: ApiChange) -> bool:
-    return change.source == "openapi" or change.kind in {"endpoint_removed", "endpoint_renamed"}
+    return change.source == "openapi" or change.kind in {
+        "endpoint_removed",
+        "endpoint_renamed",
+    }
 
 
 def _version_gate_impacts(
@@ -924,7 +1000,12 @@ def _rest_changes(
         if changes:
             note = note + " Changelog text was used only as a hint."
         return changes, note, bool(changes)
-    if old_spec is None and new_spec is None and allow_network and service_id.lower() in PUBLIC_SPEC_URLS:
+    if (
+        old_spec is None
+        and new_spec is None
+        and allow_network
+        and service_id.lower() in PUBLIC_SPEC_URLS
+    ):
         note = _public_spec_note(service_id, uncovered or calls)
         return changes, note, bool(changes)
     if not uncovered and changes:
@@ -946,7 +1027,11 @@ def _uncovered_rest(calls: list[Chain], changes: list[ApiChange]) -> list[Chain]
     covered: list[Chain] = []
     for chain in calls:
         _method, path = split_http_target(chain.sdk_method)
-        if any(paths_match(path, change.old) or paths_match(path, change.symbol.split(" ", 1)[-1]) for change in changes):
+        if any(
+            paths_match(path, change.old)
+            or paths_match(path, change.symbol.split(" ", 1)[-1])
+            for change in changes
+        ):
             covered.append(chain)
     return [chain for chain in calls if chain not in covered]
 
@@ -959,9 +1044,7 @@ def _no_spec_note(calls: list[Chain]) -> str:
             shown.append(label)
     preview = ", ".join(shown[:4])
     extra = f" (+{len(shown) - 4} more)" if len(shown) > 4 else ""
-    return (
-        f"not compared: {len(shown)} REST call(s) had no OpenAPI spec to compare ({preview}{extra})"
-    )
+    return f"not compared: {len(shown)} REST call(s) had no OpenAPI spec to compare ({preview}{extra})"
 
 
 def _public_spec_note(service_id: str, calls: list[Chain]) -> str:
@@ -995,7 +1078,9 @@ def _unfetched_wheel_note(
     return f"not compared: could not fetch {package} wheel(s) {listed}"
 
 
-def _missing_surface_note(from_version: str, to_version: str, *, old_missing: bool = True) -> str:
+def _missing_surface_note(
+    from_version: str, to_version: str, *, old_missing: bool = True
+) -> str:
     if not from_version:
         return NO_PIN_NOTE
     if old_missing:
@@ -1041,7 +1126,11 @@ def _load_index(fixtures: Path | None) -> dict[str, dict]:
     packages = payload.get("packages") if isinstance(payload, dict) else None
     if not isinstance(packages, dict):
         return {}
-    return {str(key).lower(): value for key, value in packages.items() if isinstance(value, dict)}
+    return {
+        str(key).lower(): value
+        for key, value in packages.items()
+        if isinstance(value, dict)
+    }
 
 
 def _download_wheel(
@@ -1069,12 +1158,16 @@ def _download_wheel(
         response = httpx.get(meta_url, timeout=30.0, follow_redirects=True)
         response.raise_for_status()
         meta = response.json()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
     urls = meta.get("urls") if isinstance(meta, dict) else None
     if not isinstance(urls, list):
         return None
-    wheels = [item for item in urls if isinstance(item, dict) and item.get("packagetype") == "bdist_wheel"]
+    wheels = [
+        item
+        for item in urls
+        if isinstance(item, dict) and item.get("packagetype") == "bdist_wheel"
+    ]
     chosen = _prefer_wheel(wheels)
     if chosen is None:
         return None
@@ -1091,11 +1184,15 @@ def _download_wheel(
         # Write to a private temp path then replace, so a concurrent reader never
         # sees a partial wheel and a failed fetch never deletes another process's
         # completed download.
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{package}-", suffix=".whl", dir=dest.parent)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{package}-", suffix=".whl", dir=dest.parent
+        )
         tmp_path = Path(tmp_name)
         try:
-            with os.fdopen(fd, "wb") as handle:
-                with httpx.stream("GET", url, timeout=60.0, follow_redirects=True) as streamed:
+            with os.fdopen(fd, "wb") as handle:  # noqa: SIM117
+                with httpx.stream(
+                    "GET", url, timeout=60.0, follow_redirects=True
+                ) as streamed:
                     streamed.raise_for_status()
                     total = 0
                     for chunk in streamed.iter_bytes():
@@ -1104,7 +1201,7 @@ def _download_wheel(
                             return None
                         handle.write(chunk)
             tmp_path.replace(dest)
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
         finally:
             tmp_path.unlink(missing_ok=True)
@@ -1139,7 +1236,12 @@ def _implementation_wheel(
         return None
     if not _is_shim_wheel(wheel):
         return wheel
-    from conduit.impact.shipped_specs import closed_pins, locate_wheel, read_wheel_metadata, wheel_identity
+    from conduit.impact.shipped_specs import (
+        closed_pins,
+        locate_wheel,
+        read_wheel_metadata,
+        wheel_identity,
+    )
 
     name, version = wheel_identity(wheel)
     marker = f"{name}=={version}" if name and version else str(wheel.resolve())
@@ -1157,7 +1259,9 @@ def _implementation_wheel(
         search_dirs.append(fixtures)
     next_seen = seen | {marker}
     for dep_name, dep_version in ordered:
-        found = locate_wheel(dep_name, dep_version, search_dirs) if search_dirs else None
+        found = (
+            locate_wheel(dep_name, dep_version, search_dirs) if search_dirs else None
+        )
         if found is None and allow_network:
             found = _download_wheel(
                 dep_name,
@@ -1191,7 +1295,7 @@ def _is_shim_wheel(wheel: Path) -> bool:
 
     try:
         return not load_api(wheel)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -1204,4 +1308,4 @@ def _prefer_wheel(wheels: list[dict]) -> dict | None:
         py3 = 0 if "py3" in name or "py2.py3" in name else 1
         return py3, name
 
-    return sorted(wheels, key=rank)[0]
+    return sorted(wheels, key=rank)[0]  # noqa: FURB192

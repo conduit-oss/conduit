@@ -1,10 +1,9 @@
 """Replacement candidates for removed symbols, derived from a wheel pair.
 
 Candidates are public callables that appear only in the newer wheel. Ranking
-uses same-owner novelty, shared name tokens, leaf-name match, real parameters
-vs empty class signatures, and overlap with the removed symbol's parameters /
-call-site kwargs. Prefer public package paths over private modules, and demote
-beta / types-helper / event-namespace noise. No vendor tables.
+prefers names the SDK itself mentioned (deprecation / stub / migration text),
+then call-kwarg overlap, similar return shape, and sibling renames. Same-owner
+membership alone is not evidence — those rows are dropped. No vendor tables.
 """
 
 from __future__ import annotations
@@ -26,7 +25,15 @@ _CAMEL = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|$)|[a-z]+\d*|\d+")
 _SKIP_PARAMS = frozenset({"self", "cls", "args", "kwargs"})
 _PREVIEW_SEGMENTS = frozenset({"beta", "experimental", "realtime", "preview"})
 _TYPE_HELPERS = frozenset(
-    {"construct", "model_construct", "to_json", "to_dict", "model_dump", "model_dump_json", "copy"}
+    {
+        "construct",
+        "model_construct",
+        "to_json",
+        "to_dict",
+        "model_dump",
+        "model_dump_json",
+        "copy",
+    }
 )
 _NOISE_NAMESPACES = frozenset({"events", "webhooks", "testing", "mocks"})
 
@@ -122,12 +129,18 @@ def _leaf_match_score(candidate: str, removed_symbol: str) -> tuple[int, int]:
     if stem and stem in cand_forms:
         leaf_match = 1
         # Prefer the async client when the old name was ``a*``.
-        if any(_segment_base(part).startswith("Async") for part in candidate.split(".")):
+        if any(
+            _segment_base(part).startswith("Async") for part in candidate.split(".")
+        ):
             async_boost = 1
-    elif leaf_match and not stem:
-        # Sync removals prefer the non-Async client when both exist.
-        if any(_segment_base(part).startswith("Async") for part in candidate.split(".")):
-            async_boost = -1
+    elif (
+        leaf_match
+        and not stem
+        and any(
+            _segment_base(part).startswith("Async") for part in candidate.split(".")
+        )
+    ):
+        async_boost = -1
     return leaf_match, async_boost
 
 
@@ -162,6 +175,20 @@ def _same_owner_boost(candidate: str, removed_symbol: str) -> int:
     return 1 if _owner_path(candidate) == removed_owner else 0
 
 
+def _evidence_tokens(
+    shared: frozenset[str] | set[str], removed_symbol: str
+) -> frozenset[str]:
+    """Shared tokens minus package root / owner leaves (same-owner noise)."""
+    noise: set[str] = set()
+    parts = [part for part in removed_symbol.split(".") if part]
+    if parts:
+        noise.update(_fold_plural(parts[0].lower()))
+    owner = _owner_path(removed_symbol)
+    if owner:
+        noise |= set(symbol_tokens(owner))
+    return frozenset(token for token in shared if token not in noise)
+
+
 def _noise_namespace_penalty(symbol: str, removed_symbol: str) -> int:
     """Demote events/webhooks/testing/mocks unless the removal lives there."""
     removed_parts = {_segment_base(part).lower() for part in removed_symbol.split(".")}
@@ -189,7 +216,94 @@ def format_symbol_signature(sym: Symbol, *, display: str | None = None) -> str:
 
 
 def symbol_param_names(sym: Symbol) -> tuple[str, ...]:
-    return tuple(name for name in (*sym.params, *sym.kwonly) if name not in _SKIP_PARAMS)
+    return tuple(
+        name for name in (*sym.params, *sym.kwonly) if name not in _SKIP_PARAMS
+    )
+
+
+def _params_related(left: str, right: str) -> bool:
+    """True when kwargs look like a rename (shared prefix / stem)."""
+    a = (left or "").lower()
+    b = (right or "").lower()
+    if not a or not b or a == b:
+        return bool(a) and a == b
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    if len(shorter) >= 4 and longer.startswith(shorter):
+        return True
+    a_parts = [part for part in a.split("_") if part]
+    b_parts = [part for part in b.split("_") if part]
+    return bool(len(a_parts) >= 2 and len(b_parts) >= 2 and a_parts[:2] == b_parts[:2])
+
+
+def param_overlap_score(wanted: set[str], candidate: set[str]) -> int:
+    """Exact matches count double; related rename pairs count once."""
+    if not wanted or not candidate:
+        return 0
+    exact = wanted & candidate
+    score = 2 * len(exact)
+    remaining_w = wanted - exact
+    remaining_c = candidate - exact
+    used: set[str] = set()
+    for old in remaining_w:
+        for new in remaining_c:
+            if new in used:
+                continue
+            if _params_related(old, new):
+                score += 1
+                used.add(new)
+                break
+    return score
+
+
+def _return_shape_match(
+    candidate: str,
+    *,
+    old_kind: str,
+    new_kinds: dict[str, str],
+) -> int:
+    if not old_kind or not new_kinds:
+        return 0
+    kind = new_kinds.get(candidate) or ""
+    if not kind:
+        compact = candidate.replace("()", "")
+        kind = new_kinds.get(compact) or ""
+    if not kind:
+        return 0
+    if kind == old_kind:
+        return 1
+    if old_kind in {"list", "dict"} and kind in {"object", "model"}:
+        return 0
+    return 0
+
+
+def _sibling_rename_boost(candidate: str, sibling_destinations: Iterable[str]) -> int:
+    """1 when the candidate shares a path prefix with another rename in this release."""
+    destinations = [name for name in sibling_destinations if name]
+    if not destinations:
+        return 0
+    cand = strip_private_segments(candidate).replace("()", "")
+    cand_parts = [_segment_base(part).lower() for part in cand.split(".") if part]
+    if len(cand_parts) < 2:
+        return 0
+    for dest in destinations:
+        dest_parts = [
+            _segment_base(part).lower()
+            for part in strip_private_segments(dest).replace("()", "").split(".")
+            if part
+        ]
+        if len(dest_parts) < 2:
+            continue
+        # Share package + next segment (e.g. acmesdk.Client / Client.messages).
+        if cand_parts[0] == dest_parts[0] and (
+            cand_parts[1] == dest_parts[1]
+            or (
+                len(cand_parts) > 2
+                and len(dest_parts) > 2
+                and cand_parts[1] == dest_parts[1]
+            )
+        ):
+            return 1
+    return 0
 
 
 def pick_candidates(
@@ -200,23 +314,23 @@ def pick_candidates(
     old_params: Iterable[str] | None = None,
     call_kwargs: Iterable[str] | None = None,
     hint_names: Iterable[str] | None = None,
+    old_return_kind: str = "",
+    new_return_kinds: dict[str, str] | None = None,
+    sibling_destinations: Iterable[str] | None = None,
     limit: int = MAX_CANDIDATES,
 ) -> list[dict[str, object]]:
     """Return up to ``limit`` ``{symbol, signature, async}`` replacement rows.
 
-    Prefer new members on the same owner, then callables with real parameters,
-    leaf-name matches, shared path tokens (package-root tokens that dominate
-    the added set are down-weighted), and parameter overlap with the removed
-    signature / call-site kwargs. ``async`` is true when the signature was
-    built from ``async def``.
-
-    ``hint_names`` are public surface names grounded in a raise-only stub's
-    message; matching added signatures (and their members) rank first.
-    Public package paths beat private modules; beta/types helpers and
-    event/webhook/test namespaces are demoted.
+    Prefer names grounded in SDK migration messages, then callables with
+    parameter overlap (including related kwarg renames), similar return shape,
+    sibling rename destinations, leaf-name matches, and shared path tokens.
+    Same-owner novelty alone is not enough — those candidates are omitted.
+    ``hint_names`` are public surface names from warn / stub / changelog text.
     """
     want = symbol_tokens(removed_symbol)
     params_map = added_params or {}
+    kinds = new_return_kinds or {}
+    siblings = tuple(sibling_destinations or ())
     wanted_params = {
         name
         for name in (*(old_params or ()), *(call_kwargs or ()))
@@ -265,21 +379,35 @@ def pick_candidates(
         # Fall back to parsing the signature string when params map is absent.
         if not cand_params:
             cand_params = _params_from_signature(signature)
-        param_overlap = len(wanted_params & cand_params) if wanted_params else 0
+        param_score = (
+            param_overlap_score(wanted_params, cand_params) if wanted_params else 0
+        )
         same_owner = _same_owner_boost(name, removed_symbol)
-        # Keep same-owner additions even when rare-token overlap is empty.
-        if not shared and param_overlap == 0 and not same_owner:
-            continue
         leaf_match, async_boost = _leaf_match_score(name, removed_symbol)
+        shape_match = _return_shape_match(
+            name, old_kind=old_return_kind, new_kinds=kinds
+        )
+        sibling = _sibling_rename_boost(name, siblings)
+        evidence_shared = _evidence_tokens(shared, removed_symbol)
+        # Evidence must beat same-owner / package-root token noise.
+        if (
+            param_score == 0
+            and leaf_match == 0
+            and not evidence_shared
+            and shape_match == 0
+            and sibling == 0
+        ):
+            continue
         n_params = len(cand_params)
         has_params = 1 if n_params > 0 else 0
         # Demote empty class/TypedDict-style signatures.
         empty_sig = 1 if n_params == 0 else 0
         is_public = 0 if path_has_private_segment(name) else 1
-        # Same-owner new members outrank leaf matches; kwargs stay secondary.
         score = (
+            param_score,
+            shape_match,
+            sibling,
             same_owner,
-            param_overlap,
             leaf_match,
             async_boost,
             is_public,
@@ -341,17 +469,31 @@ def stub_hint_candidates(
         hit_index = _hint_match_index(symbol, leaves)
         if hit_index is None:
             continue
-        # Prefer the client/type constructor, then shorter member paths.
+        leaves_hit = sum(1 for leaf in leaves if _symbol_mentions_leaf(symbol, leaf))
+        # Prefer paths that mention more of the migration message (Client + messages
+        # beats a bare Client constructor). Otherwise prefer the constructor itself.
         ctor_first = 0 if _is_hint_constructor(symbol, leaves) else 1
         member_depth = symbol.count(").")
+        has_call = 0 if "(" in symbol or "." in symbol.split("(")[0] else 1
         ranked.append(
             (
-                (hit_index, ctor_first, member_depth, len(symbol)),
+                (
+                    -leaves_hit,
+                    hit_index,
+                    ctor_first if leaves_hit <= 1 else 0,
+                    member_depth,
+                    has_call,
+                    len(symbol),
+                ),
                 symbol,
                 signature,
             )
         )
     ranked.sort(key=lambda item: item[0])
+    if ranked:
+        best_hits = -ranked[0][0][0]
+        if best_hits > 1:
+            ranked = [item for item in ranked if -item[0][0] >= best_hits]
     out: list[dict[str, str]] = []
     for _score, symbol, signature in ranked[: max(0, limit)]:
         out.append({"symbol": symbol, "signature": signature[:MAX_SIGNATURE_CHARS]})
@@ -374,7 +516,7 @@ def _symbol_mentions_leaf(symbol: str, leaf: str) -> bool:
         return False
     if f".{leaf}." in symbol or f".{leaf}(" in symbol:
         return True
-    if symbol == leaf or symbol.startswith(f"{leaf}(") or symbol.startswith(f"{leaf}."):
+    if symbol == leaf or symbol.startswith((f"{leaf}(", f"{leaf}.")):
         return True
     head = symbol.split("(", 1)[0]
     return leaf in head.split(".")

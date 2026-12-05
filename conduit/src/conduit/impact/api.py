@@ -6,6 +6,7 @@ import ast
 import re
 import tempfile
 import zipfile
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -271,6 +272,14 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     stub_names = {name for name, sym in after.items() if sym.raise_only_stub}
     # Hints must name a real replacement on the new surface, not the stub itself.
     hint_surface = new_public - stub_names
+    # Published candidate paths (Client().messages.create) expose attribute leaves
+    # that are not always separate public symbols.
+    for display in added_signatures:
+        for part in display.replace("()", ".").split("."):
+            base = part.split("(", 1)[0].strip()
+            if base and not base.startswith("_"):
+                hint_surface.add(base)
+                hint_surface.add(display)
     stub_hints: dict[str, tuple[str, ...]] = {}
     for name, sym in after.items():
         if not sym.raise_only_stub:
@@ -281,6 +290,33 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
         grounded = _stub_hints_on_surface(sym.stub_hints, hint_surface)
         if grounded:
             stub_hints[name] = grounded
+    for name, sym in before.items():
+        if name in stub_hints:
+            continue
+        tokens = sym.stub_hints
+        if not tokens:
+            continue
+        other = after.get(name)
+        if (
+            other is not None
+            and not other.raise_only_stub
+            and not other.deprecated
+            and not sym.deprecated
+        ):
+            continue
+        grounded = _stub_hints_on_surface(tokens, hint_surface)
+        if grounded:
+            stub_hints[name] = grounded
+    for name, tokens in _getattr_migration_hints(new_index, hint_surface).items():
+        if name in stub_hints or not tokens:
+            continue
+        stub_hints[name] = tokens
+    for name, tokens in _doc_migration_hints(
+        old_root, new_root, before, hint_surface
+    ).items():
+        if name in stub_hints or not tokens:
+            continue
+        stub_hints[name] = tokens
     diff = _WheelDiff(changes)
     # Rewrite old return-class paths through relocation so receivers bound from
     # stub-replaced constructors attribute to the new class, not the deleted module.
@@ -1129,6 +1165,7 @@ def _symbol(qualname: str, node: ast.AST) -> Symbol:
     params, kwonly, required = _params(node)
     stub = is_raise_only_stub(node)
     hints = stub_message_hints(node) if stub else ()
+    hints = _merge_hint_tokens(hints, warn_message_hints(node))
     message = stub_raise_message(node) if stub else ""
     return Symbol(
         qualname,
@@ -1164,12 +1201,55 @@ def stub_message_hints(node: ast.AST) -> tuple[str, ...]:
     texts: list[str] = []
     for child in node.body:
         texts.extend(_string_texts(child))
+    return _idents_from_texts(texts)
+
+
+def warn_message_hints(node: ast.AST) -> tuple[str, ...]:
+    """Identifier tokens from ``warnings.warn`` / ``warn`` deprecation messages."""
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return ()
+    texts: list[str] = []
+    for child in ast.walk(node):
+        if not isinstance(child, ast.Call):
+            continue
+        if not _is_warn_call(child):
+            continue
+        for arg in child.args[:1]:
+            texts.extend(_string_texts(arg))
+        for kw in child.keywords:
+            if kw.arg in {None, "message"} and kw.value is not None:
+                texts.extend(_string_texts(kw.value))
+    return _idents_from_texts(texts)
+
+
+def _is_warn_call(node: ast.Call) -> bool:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id == "warn"
+    if isinstance(func, ast.Attribute):
+        return func.attr == "warn"
+    return False
+
+
+def _idents_from_texts(texts: Iterable[str]) -> tuple[str, ...]:
     found: list[str] = []
     seen: set[str] = set()
     for text in texts:
         for match in _IDENT.finditer(text):
             name = match.group(1)
             if name in seen or name in _STUB_HINT_STOPWORDS:
+                continue
+            seen.add(name)
+            found.append(name)
+    return tuple(found)
+
+
+def _merge_hint_tokens(*groups: Iterable[str]) -> tuple[str, ...]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        for name in group:
+            if not name or name in seen:
                 continue
             seen.add(name)
             found.append(name)
@@ -1218,6 +1298,172 @@ def _stub_hints_on_surface(
         )
     )
     return tuple(found)
+
+
+_MIGRATION_DOC_STEMS = (
+    "CHANGELOG",
+    "CHANGES",
+    "HISTORY",
+    "MIGRATION",
+    "MIGRATE",
+    "UPGRADING",
+    "UPGRADE",
+    "NEWS",
+)
+
+
+def _getattr_migration_hints(
+    index: dict[str, _Mod],
+    hint_surface: set[str],
+) -> dict[str, tuple[str, ...]]:
+    """``pkg.RemovedName`` → surface names mentioned in module ``__getattr__`` raises."""
+    out: dict[str, tuple[str, ...]] = {}
+    for mod in index.values():
+        for node in _module_level(mod.tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if node.name != "__getattr__":
+                continue
+            for old_leaf, texts in _getattr_raise_messages(node):
+                tokens = _idents_from_texts(texts)
+                grounded = _stub_hints_on_surface(tokens, hint_surface)
+                if not grounded:
+                    continue
+                key = f"{mod.name}.{old_leaf}"
+                if key not in out:
+                    out[key] = grounded
+    return out
+
+
+def _getattr_raise_messages(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> list[tuple[str, list[str]]]:
+    """Pairs of ``(attribute_leaf, message texts)`` from ``__getattr__`` branches."""
+    found: list[tuple[str, list[str]]] = []
+    for child in ast.walk(node):
+        if not isinstance(child, ast.If):
+            continue
+        leaves = _getattr_compared_names(child.test)
+        if not leaves:
+            continue
+        texts: list[str] = []
+        for stmt in child.body:
+            if isinstance(stmt, ast.Raise):
+                texts.extend(_string_texts(stmt))
+        if not texts:
+            continue
+        for leaf in leaves:
+            found.append((leaf, texts))
+    return found
+
+
+def _getattr_compared_names(test: ast.AST) -> list[str]:
+    """Attribute names compared to ``__getattr__``'s argument (``name == \"X\"``)."""
+    if isinstance(test, ast.Compare):
+        return _getattr_compare_leaves(test)
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, (ast.Or, ast.And)):
+        found: list[str] = []
+        for value in test.values:
+            found.extend(_getattr_compared_names(value))
+        return found
+    return []
+
+
+def _getattr_compare_leaves(node: ast.Compare) -> list[str]:
+    left = node.left
+    if (
+        isinstance(left, ast.Name)
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], ast.Eq)
+    ):
+        comparator = node.comparators[0]
+        if isinstance(comparator, ast.Constant) and isinstance(comparator.value, str):
+            return [comparator.value]
+    if isinstance(left, ast.Constant) and isinstance(left.value, str):  # noqa: SIM102
+        if len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
+            return [left.value]
+    if (
+        isinstance(left, ast.Name)
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], (ast.In,))
+    ):
+        comparator = node.comparators[0]
+        if isinstance(comparator, (ast.Set, ast.Tuple, ast.List)):
+            return [
+                elt.value
+                for elt in comparator.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            ]
+    return []
+
+
+def _doc_migration_hints(
+    old_root: Path,
+    new_root: Path,
+    before: dict[str, Symbol],
+    hint_surface: set[str],
+) -> dict[str, tuple[str, ...]]:
+    """Grounded replacements named in CHANGELOG / MIGRATION docs in either wheel."""
+    texts = _migration_doc_texts(old_root) + _migration_doc_texts(new_root)
+    if not texts or not before:
+        return {}
+    blob = "\n".join(texts)
+    out: dict[str, tuple[str, ...]] = {}
+    for name in before:
+        leaf = name.rsplit(".", 1)[-1]
+        if not leaf or (leaf not in blob and name not in blob):
+            continue
+        snippets = _snippets_mentioning(blob, name, leaf)
+        if not snippets:
+            continue
+        tokens = _idents_from_texts(snippets)
+        grounded = _stub_hints_on_surface(tokens, hint_surface)
+        if grounded:
+            out[name] = grounded
+    return out
+
+
+def _migration_doc_texts(root: Path) -> list[str]:
+    found: list[str] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        if any(
+            part.endswith(".dist-info") or part.endswith(".egg-info")  # noqa: PIE810
+            for part in path.parts
+        ):
+            continue
+        stem = path.stem.upper().replace("-", "_")
+        if not any(  # noqa: SIM102
+            stem == name or stem.startswith(name + "_") or stem.startswith(name)  # noqa: PIE810
+            for name in _MIGRATION_DOC_STEMS
+        ):
+            # Also accept README sections is too broad; stick to migration filenames.
+            if path.name.upper() not in {f"{n}.MD" for n in _MIGRATION_DOC_STEMS} | {
+                f"{n}.RST" for n in _MIGRATION_DOC_STEMS
+            } | {f"{n}.TXT" for n in _MIGRATION_DOC_STEMS}:
+                continue
+        if path.suffix.lower() not in {".md", ".rst", ".txt", ".markdown", ""}:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if text.strip():
+            found.append(text)
+    return found
+
+
+def _snippets_mentioning(blob: str, qualname: str, leaf: str) -> list[str]:
+    """Lines (plus neighbors) that mention the removed symbol or its leaf."""
+    lines = blob.splitlines()
+    hits: list[str] = []
+    for index, line in enumerate(lines):
+        if qualname in line or re.search(rf"(?<![\w.]){re.escape(leaf)}(?![\w])", line):
+            start = max(0, index - 1)
+            end = min(len(lines), index + 2)
+            hits.append("\n".join(lines[start:end]))
+    return hits
 
 
 def _is_abstractmethod(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -1316,6 +1562,8 @@ _STUB_HINT_STOPWORDS = frozenset(
         "client",
         "create",
         "def",
+        "deprecated",
+        "deprecation",
         "do",
         "else",
         "example",
@@ -1343,12 +1591,15 @@ _STUB_HINT_STOPWORDS = frozenset(
         "return",
         "self",
         "something",
+        "stacklevel",
         "stuff",
         "the",
         "there",
         "to",
         "top",
         "use",
+        "warning",
+        "warnings",
         "your",
     }
 )

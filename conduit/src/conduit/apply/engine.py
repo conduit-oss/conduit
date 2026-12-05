@@ -1881,6 +1881,7 @@ def _apply_one(
             _reject_missing_await(pack, patched, span)
             _reject_dropped_exception_candidate(pack, patched)
             _reject_incomplete_return_shape(pack, patched, span)
+            _reject_ungrounded_sdk_names(pack, patched, span)
             drops: dict[str, Any] = {}
             flows = _verify_site_cleared(config, site, patched, span, drops)
             t_tests = time.perf_counter()
@@ -4047,6 +4048,119 @@ def _reject_unknown_new_surface(
     if not findings:
         return
     raise PatchError(format_surface_feedback(findings))
+
+
+def _reject_ungrounded_sdk_names(
+    pack: ContextPack, patched: str, span: tuple[int, int]
+) -> None:
+    """Reject removal rewrites that *call* SDK names outside candidates / old code.
+
+    Exception path renames (Attribute uses, not calls) are left to the other
+    gates. When impact listed no grounded candidate, inventing a new SDK call
+    keeps the site needs-human.
+    """
+    site = pack.site
+    if site.kind not in {"removed", "renamed"}:
+        return
+    dep = (site.dependency or "").strip()
+    if not dep:
+        return
+    allowed = _grounded_sdk_names(pack)
+    used = _sdk_call_leaves_in_span(patched, dep, span)
+    bad = sorted(name for name in used if name not in allowed)
+    if not bad:
+        return
+    if pack.candidates:
+        raise PatchError(
+            "rewrite calls SDK name "
+            f"{bad[0]} not listed in candidates or the old code; "
+            "use a grounded candidate or leave the site for a human"
+        )
+    raise PatchError(
+        "no known replacement for this removed API; "
+        f"rewrite invents SDK name {bad[0]} — mark needs-human rather than guess"
+    )
+
+
+def _grounded_sdk_names(pack: ContextPack) -> set[str]:
+    """Leaves allowed from candidates plus names already in the old site source."""
+    allowed: set[str] = set()
+    for item in pack.candidates:
+        symbol = str(item.get("symbol") or "")
+        allowed |= _path_leaves(symbol)
+    for blob in (
+        pack.function_source,
+        pack.full_source,
+        pack.site.symbol,
+        pack.site.expr,
+        pack.site.new_signature or "",
+        "\n".join(pack.imports),
+    ):
+        allowed |= _python_identifier_leaves(blob or "")
+    return {name for name in allowed if name}
+
+
+def _path_leaves(symbol: str) -> set[str]:
+    found: set[str] = set()
+    for part in (symbol or "").replace("()", ".").split("."):
+        base = part.split("(", 1)[0].strip()
+        if base and base.isidentifier():
+            found.add(base)
+    return found
+
+
+def _python_identifier_leaves(text: str) -> set[str]:
+    return {
+        match.group(0)
+        for match in re.finditer(r"\b[A-Za-z_][A-Za-z0-9_]*\b", text or "")
+    }
+
+
+def _sdk_call_leaves_in_span(
+    patched: str, dependency: str, span: tuple[int, int]
+) -> set[str]:
+    """Final attribute of each Call whose callee is rooted at the dependency."""
+    try:
+        tree = ast.parse(patched)
+    except SyntaxError:
+        return set()
+    roots = {dependency, dependency.split(".", 1)[0]}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if (alias.name or "").split(".", 1)[0] == dependency.split(".", 1)[0]:
+                    roots.add(alias.asname or alias.name.split(".", 1)[0])
+        elif (node.module or "").split(".", 1)[0] == dependency.split(".", 1)[0]:
+            for alias in node.names:
+                roots.add(alias.asname or alias.name)
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        line = getattr(node, "lineno", 0) or 0
+        if not (span[0] <= line <= span[1]):
+            continue
+        func = node.func
+        if _attribute_root(func) not in roots:
+            continue
+        if isinstance(func, ast.Attribute):
+            found.add(func.attr)
+        elif isinstance(func, ast.Name):
+            found.add(func.id)
+    return found
+
+
+def _attribute_root(node: ast.AST) -> str:
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        cur = cur.value
+    if isinstance(cur, ast.Call):
+        return _attribute_root(cur.func)
+    if isinstance(cur, ast.Name):
+        return cur.id
+    return ""
 
 
 def _budget_exhausted_error(previous: str) -> str:

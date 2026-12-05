@@ -66,7 +66,9 @@ def test_candidates_from_recorded_sqlalchemy_wheels():
         if cands:
             hit = (item, cands)
             break
-    assert hit is not None, "expected at least one removed symbol with token-sharing adds"
+    assert hit is not None, (
+        "expected at least one removed symbol with token-sharing adds"
+    )
     item, cands = hit
     assert len(cands) <= MAX_CANDIDATES
     want = symbol_tokens(item.symbol)
@@ -106,11 +108,11 @@ def test_param_overlap_ranks_rename_over_token_noise(tmp_path: Path):
     for root in (old_root, new_root):
         pkg = root / "acme"
         pkg.mkdir(parents=True)
-        (pkg / "__init__.py").write_text("from .client import Client\n", encoding="utf-8")
+        (pkg / "__init__.py").write_text(
+            "from .client import Client\n", encoding="utf-8"
+        )
     (old_root / "acme" / "client.py").write_text(
-        "class Client:\n"
-        "    def fetch(self, id, timeout=None):\n"
-        "        return id\n",
+        "class Client:\n    def fetch(self, id, timeout=None):\n        return id\n",
         encoding="utf-8",
     )
     (new_root / "acme" / "client.py").write_text(
@@ -136,7 +138,9 @@ def test_param_overlap_ranks_rename_over_token_noise(tmp_path: Path):
         call_kwargs=("id", "timeout"),
     )
     assert cands
-    assert cands[0]["symbol"].endswith("Client().retrieve"), [row["symbol"] for row in cands]
+    assert cands[0]["symbol"].endswith("Client().retrieve"), [
+        row["symbol"] for row in cands
+    ]
 
 
 def test_plural_fold_and_leaf_prefer_callable_params():
@@ -178,7 +182,11 @@ def _acmekit_chat_migration(tmp_path: Path) -> tuple[Path, Path]:
     """1.0 Chat.create/acreate + errors → 2.0 Client/AsyncClient + public RateLimit."""
     old_root = tmp_path / "acmekit-old"
     new_root = tmp_path / "acmekit-new"
-    _write(old_root, "acmekit/__init__.py", "from .chat import Chat\nfrom . import errors\n")
+    _write(
+        old_root,
+        "acmekit/__init__.py",
+        "from .chat import Chat\nfrom . import errors\n",
+    )
     _write(
         old_root,
         "acmekit/chat.py",
@@ -320,9 +328,12 @@ def test_acmekit_create_ranks_public_client_over_noise(tmp_path: Path):
     assert cands
     symbols = [row["symbol"] for row in cands]
     assert symbols[0] == "acmekit.Client().chat.completions.create", symbols
-    assert all("_client" not in name and "_exceptions" not in name for name in symbols), symbols
+    assert all(
+        "_client" not in name and "_exceptions" not in name for name in symbols
+    ), symbols
     assert not any(
-        name.startswith("acmekit.types.") and name.rsplit(".", 1)[-1]
+        name.startswith("acmekit.types.")
+        and name.rsplit(".", 1)[-1]
         in {"construct", "to_json", "to_dict", "model_dump", "copy"}
         for name in symbols[:3]
     ), symbols
@@ -369,11 +380,11 @@ def test_acmekit_foo_bar_rename_still_ranks_by_params(tmp_path: Path):
     for root in (old_root, new_root):
         pkg = root / "acmekit"
         pkg.mkdir(parents=True)
-        (pkg / "__init__.py").write_text("from .client import Client\n", encoding="utf-8")
+        (pkg / "__init__.py").write_text(
+            "from .client import Client\n", encoding="utf-8"
+        )
     (old_root / "acmekit" / "client.py").write_text(
-        "class Client:\n"
-        "    def foo(self, id, timeout=None):\n"
-        "        return id\n",
+        "class Client:\n    def foo(self, id, timeout=None):\n        return id\n",
         encoding="utf-8",
     )
     (new_root / "acmekit" / "client.py").write_text(
@@ -404,13 +415,19 @@ def test_acmekit_candidate_order_is_deterministic(tmp_path: Path):
     old_root, new_root = _acmekit_chat_migration(tmp_path)
     diff = diff_wheels(old_root, new_root)
     removed = "acmekit.Chat.create"
-    kwargs = dict(
-        added_params=diff.added_params,
-        old_params=diff.before_params.get(removed),
-        call_kwargs=("model", "messages"),
-    )
-    first = [row["symbol"] for row in pick_candidates(removed, diff.added_signatures, **kwargs)]
-    second = [row["symbol"] for row in pick_candidates(removed, diff.added_signatures, **kwargs)]
+    kwargs = {
+        "added_params": diff.added_params,
+        "old_params": diff.before_params.get(removed),
+        "call_kwargs": ("model", "messages"),
+    }
+    first = [
+        row["symbol"]
+        for row in pick_candidates(removed, diff.added_signatures, **kwargs)
+    ]
+    second = [
+        row["symbol"]
+        for row in pick_candidates(removed, diff.added_signatures, **kwargs)
+    ]
     assert first == second
     assert first, "expected at least one candidate"
 
@@ -452,7 +469,8 @@ def test_instance_method_candidate_uses_holder_path(tmp_path: Path):
         "Client(" in name and "completions.create" in name for name in symbols
     ), symbols
     assert not any(
-        name.endswith("Completions.create") and "Client(" not in name for name in symbols
+        name.endswith("Completions.create") and "Client(" not in name
+        for name in symbols
     ), symbols
     hit = next(row for row in cands if "Client(" in row["symbol"])
     assert "messages" in hit["signature"]
@@ -541,10 +559,10 @@ def test_apply_follows_instance_candidate_path(tmp_path: Path, monkeypatch):
     import textwrap
 
     from conduit.apply.client import FakeModelClient
+    from conduit.apply.config import TokenFactorySettings
     from conduit.apply.engine import ApplyConfig, apply_sites
     from conduit.apply.impact_input import sites_from_payload
     from conduit.apply.models import SiteStatus
-    from conduit.apply.config import TokenFactorySettings
 
     old_root = tmp_path / "old"
     new_root = tmp_path / "new"
@@ -646,7 +664,7 @@ def test_apply_follows_instance_candidate_path(tmp_path: Path, monkeypatch):
             client=client,
             site_cleared=lambda *_a, **_k: True,
             test_cmd=(
-                "python3 -c \"import mod; "
+                'python3 -c "import mod; '
                 "assert mod.broken() == {'text': 'hi'}; "
                 "assert 'Client(' in open('mod.py').read()\""
             ),
@@ -676,7 +694,9 @@ def test_apply_follows_instance_candidate_path(tmp_path: Path, monkeypatch):
             sys.path.remove(str(root))
 
 
-def _wheel_pair(tmp_path: Path, name: str, old_body: str, new_body: str) -> tuple[Path, Path, Path]:
+def _wheel_pair(
+    tmp_path: Path, name: str, old_body: str, new_body: str
+) -> tuple[Path, Path, Path]:
     """Build old/new unpacked trees and a fixtures dir with wheels + index.json."""
     import json
     import zipfile
@@ -744,9 +764,15 @@ def test_async_instance_candidate_marks_coroutine(tmp_path: Path):
     assert any(name.endswith("Pulse().aemit") for name in diff.added_signatures), list(
         diff.added_signatures
     )
-    aemit_sig = next(sig for name, sig in diff.added_signatures.items() if name.endswith("aemit"))
+    aemit_sig = next(
+        sig for name, sig in diff.added_signatures.items() if name.endswith("aemit")
+    )
     assert aemit_sig.lstrip().startswith("async "), aemit_sig
-    emit_sig = next(sig for name, sig in diff.added_signatures.items() if name.endswith("Pulse().emit"))
+    emit_sig = next(
+        sig
+        for name, sig in diff.added_signatures.items()
+        if name.endswith("Pulse().emit")
+    )
     assert not emit_sig.lstrip().startswith("async "), emit_sig
     cands = pick_candidates(
         "acmekit.emit",
@@ -1006,11 +1032,11 @@ def test_monkeypatch_assignment_leftover_not_accepted(tmp_path: Path):
 
     from conduit.apply.client import FakeModelClient
     from conduit.apply.config import TokenFactorySettings
+    from conduit.apply.context import build_context_pack
     from conduit.apply.engine import ApplyConfig, apply_sites
     from conduit.apply.impact_input import sites_from_payload
     from conduit.apply.models import SiteStatus
     from conduit.apply.prompts import propose_messages
-    from conduit.apply.context import build_context_pack
 
     old_body = (
         "class Widget:\n"
@@ -1331,9 +1357,9 @@ def test_monkeypatch_via_module_level_instance_clears_impact(tmp_path: Path):
         to_version="2.0.0",
         allow_network=False,
     )
-    assert not any(
-        "Widget" in (item.symbol or "") for item in impacts
-    ), [(item.symbol, [(s.line, s.expr) for s in item.sites]) for item in impacts]
+    assert not any("Widget" in (item.symbol or "") for item in impacts), [
+        (item.symbol, [(s.line, s.expr) for s in item.sites]) for item in impacts
+    ]
 
 
 def _acmekit_invoice_upcoming_migration(tmp_path: Path) -> tuple[Path, Path]:
@@ -1402,9 +1428,7 @@ def test_acmekit_invoice_upcoming_ranks_same_owner_create_preview_first(tmp_path
     old_root, new_root = _acmekit_invoice_upcoming_migration(tmp_path)
     diff = diff_wheels(old_root, new_root)
     removed = "acmekit.Invoice.upcoming"
-    assert any(
-        item.kind == "removed" and item.symbol == removed for item in diff
-    )
+    assert any(item.kind == "removed" and item.symbol == removed for item in diff)
     assert "acmekit.Invoice.create_preview" in diff.added_signatures
     assert any(
         "InvoiceNoticeEvent" in name and name.endswith("update")
@@ -1456,7 +1480,9 @@ def test_acmekit_removed_class_method_ranking_unchanged(tmp_path: Path):
         call_kwargs=("id", "timeout"),
     )
     assert cands
-    assert cands[0]["symbol"].endswith("Client().retrieve"), [row["symbol"] for row in cands]
+    assert cands[0]["symbol"].endswith("Client().retrieve"), [
+        row["symbol"] for row in cands
+    ]
 
 
 def test_acmekit_rename_without_same_owner_falls_back(tmp_path: Path):
@@ -1495,3 +1521,200 @@ def test_acmekit_rename_without_same_owner_falls_back(tmp_path: Path):
     symbols = [row["symbol"] for row in cands]
     assert symbols[0].endswith("Factory.build"), symbols
     assert not any("Factory().build" in name for name in symbols), symbols
+
+
+def _acmesdk_completion_warn_trees(tmp_path: Path) -> tuple[Path, Path]:
+    """v1.5 Completion.create warns to use Client.messages.create; v2 ships it."""
+    old_root = tmp_path / "acmesdk-v15"
+    new_root = tmp_path / "acmesdk-v2"
+    _write(
+        old_root,
+        "acmesdk/__init__.py",
+        "import warnings\n"
+        "\n"
+        "class Completion:\n"
+        "    @classmethod\n"
+        "    def create(cls, *, prompt, max_tokens_to_sample=100):\n"
+        "        warnings.warn(\n"
+        "            'Completion.create is deprecated; use Client.messages.create',\n"
+        "            DeprecationWarning,\n"
+        "            stacklevel=2,\n"
+        "        )\n"
+        "        return {'text': prompt}\n",
+    )
+    _write(
+        new_root,
+        "acmesdk/__init__.py",
+        "class Messages:\n"
+        "    def create(self, *, messages, max_tokens=100):\n"
+        "        return {'text': messages[0]['content']}\n"
+        "\n"
+        "class Client:\n"
+        "    def __init__(self, timeout=None, qs=None):\n"
+        "        self.messages = Messages()\n"
+        "        self.timeout = timeout\n"
+        "        self.qs = qs\n"
+        "\n"
+        "    def ping(self):\n"
+        "        return True\n"
+        "\n"
+        "class foundry:\n"
+        "    class BaseClient:\n"
+        "        def create(self):\n"
+        "            return None\n",
+    )
+    return old_root, new_root
+
+
+def test_acmesdk_warn_hint_ranks_messages_create(tmp_path: Path):
+    """v1.5 warn 'use Client.messages.create' → top candidate is that path."""
+    old_root, new_root = _acmesdk_completion_warn_trees(tmp_path)
+    diff = diff_wheels(old_root, new_root)
+    removed = "acmesdk.Completion.create"
+    hints = getattr(diff, "stub_hints", {}) or {}
+    assert hints.get(removed), hints
+    cands = pick_candidates(
+        removed,
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get(removed),
+        call_kwargs=("prompt", "max_tokens_to_sample"),
+        hint_names=hints.get(removed) or (),
+    )
+    assert cands
+    assert cands[0]["symbol"] == "acmesdk.Client().messages.create", [
+        row["symbol"] for row in cands
+    ]
+    assert not any(row["symbol"].endswith("ping") for row in cands), [
+        row["symbol"] for row in cands
+    ]
+
+
+def test_no_hint_no_overlap_yields_empty_candidates(tmp_path: Path):
+    """Same-owner noise alone must not invent a replacement list."""
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "new"
+    _write(
+        old_root,
+        "acmesdk/__init__.py",
+        "class Client:\n"
+        "    def completion(self, *, prompt, max_tokens_to_sample=100):\n"
+        "        return {'text': prompt}\n",
+    )
+    _write(
+        new_root,
+        "acmesdk/__init__.py",
+        "class Client:\n"
+        "    def __init__(self, timeout=None, qs=None):\n"
+        "        self.timeout = timeout\n"
+        "        self.qs = qs\n"
+        "\n"
+        "    def ping(self):\n"
+        "        return True\n"
+        "\n"
+        "class foundry:\n"
+        "    class BaseClient:\n"
+        "        pass\n",
+    )
+    diff = diff_wheels(old_root, new_root)
+    removed = "acmesdk.Client.completion"
+    cands = pick_candidates(
+        removed,
+        diff.added_signatures,
+        added_params=diff.added_params,
+        old_params=diff.before_params.get(removed),
+        call_kwargs=("prompt", "max_tokens_to_sample"),
+        hint_names=(),
+    )
+    assert cands == []
+
+
+def test_apply_rejects_invented_call_when_candidates_empty(tmp_path: Path):
+    """Fake model invents an SDK call; apply rejects it → needs-human."""
+    import json
+    import textwrap
+
+    from conduit.apply.client import FakeModelClient
+    from conduit.apply.config import TokenFactorySettings
+    from conduit.apply.context import build_context_pack
+    from conduit.apply.engine import ApplyConfig, apply_sites
+    from conduit.apply.impact_input import sites_from_payload
+    from conduit.apply.models import SiteStatus
+    from conduit.apply.prompts import propose_messages
+
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "mod.py").write_text(
+        textwrap.dedent(
+            """\
+            import acmesdk
+
+            def broken():
+                return acmesdk.Client().completion(prompt=\"hi\", max_tokens_to_sample=3)
+            """
+        ),
+        encoding="utf-8",
+    )
+    payload = {
+        "dependency": "acmesdk",
+        "impacts": [
+            {
+                "dependency": "acmesdk",
+                "from_version": "1.0",
+                "to_version": "2.0",
+                "change": "acmesdk.Client.completion removed",
+                "confidence": "high",
+                "source": "wheel",
+                "kind": "removed",
+                "symbol": "acmesdk.Client.completion",
+                "old": "acmesdk.Client.completion",
+                "new": "",
+                "candidates": [],
+                "sites": [
+                    {
+                        "path": "mod.py",
+                        "line": 4,
+                        "expr": "acmesdk.Client().completion",
+                        "confidence": "high",
+                        "via_wrapper": False,
+                    }
+                ],
+            }
+        ],
+        "deprecations": [],
+        "diffed": ["acmesdk"],
+        "notes": [],
+    }
+    sites = sites_from_payload(payload)
+    pack = build_context_pack(root, sites[0])
+    system = propose_messages(pack)[0][1]
+    assert "no known replacement" in system.lower()
+
+    invented = json.dumps(
+        {
+            "function_source": (
+                "def broken():\n"
+                '    return acmesdk.Client().widgets.magic(prompt="hi")\n'
+            ),
+            "new_imports": [],
+        }
+    )
+    client = FakeModelClient(responses=[invented, invented, invented])
+    report = apply_sites(
+        sites,
+        ApplyConfig(
+            root=root,
+            settings=TokenFactorySettings.from_env(
+                api_key="test-key-not-for-logging", max_attempts=2
+            ),
+            write=False,
+            client=client,
+            site_cleared=lambda *_a, **_k: True,
+        ),
+    )
+    assert report.results[0].status == SiteStatus.NEEDS_HUMAN, (
+        report.results[0].status,
+        report.results[0].error,
+    )
+    err = (report.results[0].error or "").lower()
+    assert "invent" in err or "no known replacement" in err or "widgets" in err, err
