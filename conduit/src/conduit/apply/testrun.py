@@ -7,10 +7,12 @@ the ``FAILED``/``ERROR`` lines of the output are used; when there are none of
 those either, only the exit code is known and every failure counts.
 
 A baseline is the same command on the PR's base state: the old dependency
-release installed and the code unchanged. A test that also failed there is
-pre-existing; it is reported, never blamed or reverted. Only a test that passed
-there (or did not exist) and fails now is a new failure. Nothing here knows any
-package, test or runner name beyond pytest's own report formats.
+release installed and the code unchanged. A test that also failed there with
+the same failure signature is pre-existing; it is reported, never blamed or
+reverted. A baseline failure whose signature changed, or whose traceback now
+passes through a rewritten file, counts as new. A test that passed there (or
+did not exist) and fails now is also new. Nothing here knows any package, test
+or runner name beyond pytest's own report formats.
 """
 
 from __future__ import annotations
@@ -36,6 +38,54 @@ FAILING = ("failed", "error")
 #: Shell / OS exit codes when the test command never started.
 _SPAWN_EXIT = frozenset({126, 127})
 _SUMMARY = re.compile(r"^(FAILED|ERROR) (\S+)(?: - .*)?$", re.M)
+_EXC_LINE = re.compile(
+    r"^([A-Za-z_][\w.]*(?:Error|Exception|Warning|Exit|Interrupt|Failure))\s*:\s*(.*)$",
+    re.MULTILINE,
+)
+_ADDR = re.compile(r"0x[0-9a-fA-F]+")
+_PATH = re.compile(
+    r"(?:[A-Za-z]:)?(?:/|\\)?(?:[\w.-]+(?:/|\\))+[\w.-]+\.py(?:, line \d+|:\d+)?"
+)
+_LINE_WORD = re.compile(r"\bline \d+\b")
+_TRACE_FILE = re.compile(r'([\w./\\-]+\.py)(?::|", line )(\d+)')
+
+
+def failure_signature(detail: str) -> str:
+    text = (detail or "").strip()
+    if not text:
+        return ""
+    matches = list(_EXC_LINE.finditer(text))
+    if matches:
+        kind, message = matches[-1].group(1), matches[-1].group(2)
+    else:
+        first = text.splitlines()[0].strip()
+        if ":" in first and " " not in first.split(":", 1)[0]:
+            kind, message = first.split(":", 1)
+            kind, message = kind.strip(), message.strip()
+        else:
+            kind, message = "", first
+    message = _normalize_failure_message(message)
+    return f"{kind}: {message}".strip(": ").strip()
+
+
+def _normalize_failure_message(message: str) -> str:
+    text = _ADDR.sub("<ADDR>", message or "")
+    text = _PATH.sub("<PATH>", text)
+    text = _LINE_WORD.sub("line <N>", text)
+    return " ".join(text.split())
+
+
+def traceback_touches(detail: str, paths: set[str]) -> bool:
+    if not detail or not paths:
+        return False
+    wanted = {path.replace("\\", "/") for path in paths}
+    for match in _TRACE_FILE.finditer(detail):
+        shown = match.group(1).replace("\\", "/")
+        for path in wanted:
+            if shown == path or shown.endswith(("/" + path, path)):
+                return True
+    normalized = detail.replace("\\", "/")
+    return any(path in normalized for path in wanted)
 
 
 def command_could_not_run(
@@ -116,6 +166,7 @@ class Baseline:
     ref: str | None = None
     #: Per-test line hits from the baseline run (empty when collection was off/failed).
     line_hits: LineHitMap = field(default_factory=LineHitMap)
+    signatures: dict[str, str] = field(default_factory=dict)
 
     @property
     def usable(self) -> bool:
@@ -141,6 +192,8 @@ class Baseline:
             "failing": sorted(self.failing),
             "outcomes": dict(sorted(self.outcomes.items())),
         }
+        if self.signatures:
+            data["signatures"] = dict(sorted(self.signatures.items()))
         if self.line_hits.collected or self.line_hits.lines:
             data["line_hits"] = self.line_hits.to_dict()
         return data
@@ -154,6 +207,7 @@ class Baseline:
             outcomes={str(k): str(v) for k, v in (data.get("outcomes") or {}).items()},
             ref=data.get("ref"),
             line_hits=LineHitMap.from_dict(data.get("line_hits")),
+            signatures={str(k): str(v) for k, v in (data.get("signatures") or {}).items()},
         )
 
     @classmethod
@@ -301,15 +355,34 @@ def select_pytest(command: str, nodes: list[str]) -> str | None:
     return shlex.join([*prefix, *cleaned])
 
 
-def judge(run: TestRun, baseline: Baseline | None) -> Verdict:
+def judge(
+    run: TestRun,
+    baseline: Baseline | None,
+    *,
+    rewritten: set[str] | None = None,
+) -> Verdict:
     """Passed when nothing fails that did not already fail on the baseline."""
     if run.ok and not run.failing:
         return Verdict(True, [], [], [])
     if baseline is None or not baseline.usable or run.source == "exit-code":
         return Verdict(run.ok, run.failing or ([] if run.ok else ["(test command)"]), [], [])
     before = baseline.failing
-    preexisting = [test for test in run.failing if test in before]
-    new = [test for test in run.failing if test not in before]
+    touched = {path.replace("\\", "/") for path in (rewritten or set())}
+    preexisting: list[str] = []
+    new: list[str] = []
+    for test in run.failing:
+        if test not in before:
+            new.append(test)
+            continue
+        detail = run.details.get(test, "")
+        old_sig = baseline.signatures.get(test, "")
+        new_sig = failure_signature(detail) if detail else ""
+        if (old_sig and new_sig and old_sig != new_sig) or (
+            touched and traceback_touches(detail, touched)
+        ):
+            new.append(test)
+        else:
+            preexisting.append(test)
     missing: list[str] = []
     if run.source == "junit":
         missing = sorted(
@@ -387,6 +460,12 @@ def record_baseline(
                     run_tests(command, tree, env)
             except Exception:
                 hits = LineHitMap()
+    signatures = {
+        test: failure_signature(run.details.get(test, ""))
+        for test in run.outcomes
+        if run.outcomes.get(test) in FAILING and run.details.get(test)
+    }
+    signatures = {test: sig for test, sig in signatures.items() if sig}
     return Baseline(
         command=command,
         exit_code=run.exit_code,
@@ -394,4 +473,5 @@ def record_baseline(
         outcomes=run.outcomes,
         ref=ref,
         line_hits=hits,
+        signatures=signatures,
     )
