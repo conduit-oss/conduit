@@ -277,7 +277,7 @@ def _return_shape_match(
 
 
 def _sibling_rename_boost(candidate: str, sibling_destinations: Iterable[str]) -> int:
-    """1 when the candidate shares a path prefix with another rename in this release."""
+    """1 when a sibling rename destination extends this candidate's full path."""
     destinations = [name for name in sibling_destinations if name]
     if not destinations:
         return 0
@@ -293,14 +293,9 @@ def _sibling_rename_boost(candidate: str, sibling_destinations: Iterable[str]) -
         ]
         if len(dest_parts) < 2:
             continue
-        # Share package + next segment (e.g. acmesdk.Client / Client.messages).
-        if cand_parts[0] == dest_parts[0] and (
-            cand_parts[1] == dest_parts[1]
-            or (
-                len(cand_parts) > 2
-                and len(dest_parts) > 2
-                and cand_parts[1] == dest_parts[1]
-            )
+        if (
+            len(dest_parts) >= len(cand_parts)
+            and dest_parts[: len(cand_parts)] == cand_parts
         ):
             return 1
     return 0
@@ -389,6 +384,11 @@ def pick_candidates(
         )
         sibling = _sibling_rename_boost(name, siblings)
         evidence_shared = _evidence_tokens(shared, removed_symbol)
+        top_level = (
+            removed_symbol.count(".") == 1
+            and strip_private_segments(name).replace("()", "").count(".") == 1
+            and not path_has_private_segment(name)
+        )
         # Evidence must beat same-owner / package-root token noise.
         if (
             param_score == 0
@@ -396,6 +396,7 @@ def pick_candidates(
             and not evidence_shared
             and shape_match == 0
             and sibling == 0
+            and not top_level
         ):
             continue
         n_params = len(cand_params)
@@ -406,10 +407,10 @@ def pick_candidates(
         score = (
             param_score,
             shape_match,
-            sibling,
             same_owner,
             leaf_match,
             async_boost,
+            sibling,
             is_public,
             -_preview_penalty(name),
             -_types_helper_penalty(name, removed_leaf),
