@@ -3,7 +3,6 @@ from __future__ import annotations
 import textwrap
 
 import pytest
-
 from conduit.apply.config import TokenFactorySettings
 from conduit.apply.engine import (
     ApplyConfig,

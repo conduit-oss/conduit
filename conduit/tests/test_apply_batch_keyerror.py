@@ -4,13 +4,12 @@ import json
 import textwrap
 from pathlib import Path
 
-from test_apply import _EXERCISE, _settings
-
 from conduit.apply import engine as engine_mod
 from conduit.apply.client import FakeModelClient
 from conduit.apply.engine import ApplyConfig, apply_sites
 from conduit.apply.impact_input import sites_from_payload
 from conduit.apply.models import SiteStatus
+from test_apply import _EXERCISE, _settings
 
 
 def _edit(name: str, body: str) -> str:

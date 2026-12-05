@@ -445,10 +445,9 @@ def _discover_test_paths(root: Path) -> set[str]:
         except ValueError:
             continue
         if (
-            rel.startswith("tests/")
+            rel.startswith(("tests/", "checks/"))
             or "/tests/" in rel
             or _TEST_NAME.search(rel)
-            or rel.startswith("checks/")
         ):
             found.add(rel)
     return found
@@ -680,7 +679,7 @@ def _stdlib_name(name: str) -> bool:
 
         if name in sys.stdlib_module_names:
             return True
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
     return name in {
         "abc",
@@ -799,7 +798,7 @@ def _covering_tests(
     modules = module_names_for_paths(set(changes))
     for prefix in importing_test_files(scratch, modules):
         for test in baseline.failing:
-            if test.startswith(prefix) or test.startswith(prefix.rstrip(":")):
+            if test.startswith((prefix, prefix.rstrip(":"))):
                 nodes.add(test)
     return nodes
 
@@ -935,16 +934,15 @@ def _is_test_path(rel: str, protected: set[str]) -> bool:
     if rel in protected:
         return True
     return bool(
-        rel.startswith("tests/")
+        rel.startswith(("tests/", "checks/"))
         or "/tests/" in rel
-        or rel.startswith("checks/")
         or _TEST_NAME.search(rel)
     )
 
 
 def _failing_ids(output: str) -> set[str]:
     found: set[str] = set()
-    for match in re.finditer(r"^(?:FAILED|ERROR) (\S+)", output or "", re.M):
+    for match in re.finditer(r"^(?:FAILED|ERROR) (\S+)", output or "", re.MULTILINE):
         found.add(match.group(1))
     return found
 

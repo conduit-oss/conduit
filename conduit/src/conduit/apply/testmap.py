@@ -8,15 +8,15 @@ collection fails or the map is empty, callers fall back to the full suite.
 
 from __future__ import annotations
 
-import ast
 import json
 import os
 import re
 import tempfile
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 _PLUGIN = r'''
 """Pytest plugin: publish the current node id for the line tracer."""
@@ -33,7 +33,7 @@ def pytest_runtest_teardown(item, nextitem):
     os.environ.pop("CONDUIT_TEST_NODE", None)
 '''
 
-_RECORDER = r'''
+_RECORDER = r"""
 import json as _json, os as _os, sys as _sys, threading as _threading, atexit as _atexit
 
 def _conduit_testmap():
@@ -109,7 +109,7 @@ try:
 except Exception:
     pass
 del _conduit_chain
-'''
+"""
 
 
 @dataclass
@@ -138,19 +138,22 @@ class LineHitMap:
         return {
             "collected": self.collected,
             "lines": {
-                path: {str(lineno): sorted(nodes) for lineno, nodes in sorted(lines.items())}
+                path: {
+                    str(lineno): sorted(nodes)
+                    for lineno, nodes in sorted(lines.items())
+                }
                 for path, lines in sorted(self.lines.items())
             },
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "LineHitMap":
+    def from_dict(cls, data: dict[str, Any] | None) -> LineHitMap:
         if not data:
             return cls()
         lines: dict[str, dict[int, set[str]]] = {}
         for path, bucket in (data.get("lines") or {}).items():
             lines[str(path)] = {
-                int(lineno): set(str(n) for n in (nodes or []))
+                int(lineno): {str(n) for n in (nodes or [])}
                 for lineno, nodes in bucket.items()
             }
         return cls(lines=lines, collected=bool(data.get("collected")))
@@ -191,18 +194,28 @@ def collecting(cwd: Path, rels: list[str], env: dict[str, str]) -> Iterator[Line
                 for rel, lines in (data.get("hits") or {}).items():
                     bucket = result.lines.setdefault(str(rel).replace("\\", "/"), {})
                     for lineno, nodes in lines.items():
-                        bucket.setdefault(int(lineno), set()).update(str(n) for n in nodes)
+                        bucket.setdefault(int(lineno), set()).update(
+                            str(n) for n in nodes
+                        )
 
 
 def python_sources(root: Path, *, limit: int = 400) -> list[str]:
     """Shallow list of project ``.py`` files to watch (tests skipped)."""
-    skip = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", "node_modules", ".tox"}
+    skip = {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        "node_modules",
+        ".tox",
+    }
     found: list[str] = []
     for path in sorted(root.rglob("*.py")):
         if any(part in skip for part in path.parts):
             continue
         rel = path.relative_to(root).as_posix()
-        if rel.startswith("tests/") or "/tests/" in rel or rel.startswith("checks/"):
+        if rel.startswith(("tests/", "checks/")) or "/tests/" in rel:
             # Still watch non-test app modules; tests themselves are not rewrite targets.
             continue
         found.append(rel)
@@ -217,7 +230,9 @@ def changed_line_numbers(original: str, current: str) -> set[int]:
 
     old, new = original.splitlines(), current.splitlines()
     out: set[int] = set()
-    for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+    for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(
+        None, old, new, autojunk=False
+    ).get_opcodes():
         if tag in ("replace", "insert"):
             out.update(range(j1 + 1, j2 + 1))
         elif tag == "delete":
@@ -227,7 +242,7 @@ def changed_line_numbers(original: str, current: str) -> set[int]:
 
 _IMPORT = re.compile(
     r"^\s*(?:from\s+([A-Za-z_][\w.]*)\s+import|import\s+([A-Za-z_][\w.]*(?:\s*,\s*[A-Za-z_][\w.]*)*))",
-    re.M,
+    re.MULTILINE,
 )
 
 
@@ -266,8 +281,7 @@ def module_names_for_paths(paths: set[str]) -> set[str]:
         if not rel.endswith(".py"):
             continue
         stem = rel[:-3]
-        if stem.endswith("/__init__"):
-            stem = stem[: -len("/__init__")]
+        stem = stem.removesuffix("/__init__")
         top = stem.split("/")[0]
         if top:
             names.add(top)
@@ -350,7 +364,14 @@ def importing_js_test_files(root: Path, modules: set[str]) -> list[str]:
         if any(part in skip for part in folder.parts):
             continue
         for child in folder.rglob("*"):
-            if child.is_file() and child.suffix.lower() in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}:
+            if child.is_file() and child.suffix.lower() in {
+                ".js",
+                ".jsx",
+                ".ts",
+                ".tsx",
+                ".mjs",
+                ".cjs",
+            }:
                 paths.append(child)
     for path in sorted(set(paths), key=lambda item: item.as_posix()):
         if any(part in skip for part in path.parts):
@@ -375,7 +396,16 @@ def importing_js_test_files(root: Path, modules: set[str]) -> list[str]:
 
 
 def known_test_files(root: Path) -> set[str]:
-    skip = {".git", ".venv", "venv", "node_modules", "dist", "build", "__pycache__", ".tox"}
+    skip = {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "dist",
+        "build",
+        "__pycache__",
+        ".tox",
+    }
     found: set[str] = set()
     for path in sorted(root.rglob("test_*.py")) + sorted(root.rglob("*_test.py")):
         if any(part in skip for part in path.parts):
@@ -398,7 +428,15 @@ def known_test_files(root: Path) -> set[str]:
         for child in folder.rglob("*"):
             if not child.is_file():
                 continue
-            if child.suffix.lower() not in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py"}:
+            if child.suffix.lower() not in {
+                ".js",
+                ".jsx",
+                ".ts",
+                ".tsx",
+                ".mjs",
+                ".cjs",
+                ".py",
+            }:
                 continue
             try:
                 found.add(child.relative_to(root).as_posix())

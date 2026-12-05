@@ -10,8 +10,6 @@ import sys
 import textwrap
 from pathlib import Path
 
-from test_apply import _edit, _impact_payload, _settings
-
 from conduit.apply import testmap as testmap_mod
 from conduit.apply.client import FakeModelClient
 from conduit.apply.engine import ApplyConfig, _targeted_command, apply_sites
@@ -22,6 +20,7 @@ from conduit.apply.selection import select_iteration_tests, validate_requested_t
 from conduit.apply.splice import parse_model_edit
 from conduit.apply.testmap import LineHitMap, changed_line_numbers
 from conduit.apply.testrun import Baseline, record_baseline, select_pytest, select_tests
+from test_apply import _edit, _impact_payload, _settings
 
 PYTEST = f"{sys.executable} -m pytest -q -p no:cacheprovider checks"
 

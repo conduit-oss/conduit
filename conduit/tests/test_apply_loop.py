@@ -5,7 +5,6 @@ import textwrap
 from pathlib import Path
 
 import pytest
-
 from conduit.apply.client import FakeModelClient
 from conduit.apply.config import TokenFactorySettings
 from conduit.apply.context_bundle import (
@@ -35,21 +34,21 @@ def _settings() -> TokenFactorySettings:
 
 
 def _site(**kwargs) -> ImpactSite:
-    base = dict(
-        path="app.py",
-        line=2,
-        expr="client.old_call",
-        dependency="acmesdk",
-        from_version="1.0",
-        to_version="2.0",
-        change="acmesdk.Client.old_call renamed to new_call",
-        confidence="high",
-        source="wheel",
-        kind="param_renamed",
-        symbol="Client.old_call",
-        old_signature="old_call(self, x)",
-        new_signature="new_call(self, x)",
-    )
+    base = {
+        "path": "app.py",
+        "line": 2,
+        "expr": "client.old_call",
+        "dependency": "acmesdk",
+        "from_version": "1.0",
+        "to_version": "2.0",
+        "change": "acmesdk.Client.old_call renamed to new_call",
+        "confidence": "high",
+        "source": "wheel",
+        "kind": "param_renamed",
+        "symbol": "Client.old_call",
+        "old_signature": "old_call(self, x)",
+        "new_signature": "new_call(self, x)",
+    }
     base.update(kwargs)
     return ImpactSite(**base)
 
@@ -448,6 +447,4 @@ def test_loop_observe_feedback_includes_scope(tmp_path: Path):
     )
     assert report.results[0].status == SiteStatus.FIXED_VERIFIED
     assert scopes
-    assert any(
-        item.startswith("full") or item.startswith("targeted") for item in scopes
-    )
+    assert any(item.startswith(("full", "targeted")) for item in scopes)

@@ -35,7 +35,7 @@ from conduit.apply.testmap import LineHitMap, collecting, python_sources
 FAILING = ("failed", "error")
 #: Shell / OS exit codes when the test command never started.
 _SPAWN_EXIT = frozenset({126, 127})
-_SUMMARY = re.compile(r"^(FAILED|ERROR) (\S+)(?: - .*)?$", re.M)
+_SUMMARY = re.compile(r"^(FAILED|ERROR) (\S+)(?: - .*)?$", re.MULTILINE)
 
 
 def command_could_not_run(
@@ -65,7 +65,9 @@ def command_could_not_run(
     return exit_code in _SPAWN_EXIT
 
 
-def command_could_not_run_note(output: str = "", error: BaseException | None = None) -> str:
+def command_could_not_run_note(
+    output: str = "", error: BaseException | None = None
+) -> str:
     """JSON/report note: ``test command could not run: <first useful line>``."""
     line = ""
     for raw in (output or "").splitlines():
@@ -101,10 +103,16 @@ class TestRun:
 
     @property
     def failing(self) -> list[str]:
-        return sorted(test for test, outcome in self.outcomes.items() if outcome in FAILING)
+        return sorted(
+            test for test, outcome in self.outcomes.items() if outcome in FAILING
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {"exit_code": self.exit_code, "source": self.source, "outcomes": dict(sorted(self.outcomes.items()))}
+        return {
+            "exit_code": self.exit_code,
+            "source": self.source,
+            "outcomes": dict(sorted(self.outcomes.items())),
+        }
 
 
 @dataclass
@@ -146,7 +154,7 @@ class Baseline:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Baseline":
+    def from_dict(cls, data: dict[str, Any]) -> Baseline:
         return cls(
             command=str(data.get("command") or ""),
             exit_code=int(data.get("exit_code") or 0),
@@ -157,7 +165,7 @@ class Baseline:
         )
 
     @classmethod
-    def load(cls, path: Path) -> "Baseline":
+    def load(cls, path: Path) -> Baseline:
         return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
 
@@ -183,7 +191,7 @@ def _node_id(case: ET.Element) -> str:
         if classname == module:
             return f"{file}::{name}"
         if classname.startswith(module + "."):
-            return f"{file}::{classname[len(module) + 1:].replace('.', '::')}::{name}"
+            return f"{file}::{classname[len(module) + 1 :].replace('.', '::')}::{name}"
     return f"{classname}::{name}"
 
 
@@ -197,8 +205,16 @@ def parse_junit(text: str) -> tuple[dict[str, str], dict[str, str]]:
         for child in case:
             tag = child.tag
             if tag in ("failure", "error"):
-                outcome = "failed" if tag == "failure" and outcome != "error" else "error"
-                details[test] = (details.get(test, "") + "\n" + (child.get("message") or "") + "\n" + (child.text or "")).strip()
+                outcome = (
+                    "failed" if tag == "failure" and outcome != "error" else "error"
+                )
+                details[test] = (
+                    details.get(test, "")
+                    + "\n"
+                    + (child.get("message") or "")
+                    + "\n"
+                    + (child.text or "")
+                ).strip()
             elif tag == "skipped" and outcome == "passed":
                 outcome = "skipped"
         if outcomes.get(test) in FAILING and outcome not in FAILING:
@@ -228,13 +244,42 @@ def run_tests(command: str, cwd: Path, env: dict[str, str] | None = None) -> Tes
         # stale .pyc of the rewrite: keep bytecode out of the scratch tree.
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         try:
-            proc = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, check=False, env=env)
+            proc = subprocess.run(
+                command,
+                shell=True,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
         except (FileNotFoundError, NotADirectoryError) as exc:
-            return TestRun(exit_code=127, output=str(exc), outcomes={}, details={}, source="exit-code")
+            return TestRun(
+                exit_code=127,
+                output=str(exc),
+                outcomes={},
+                details={},
+                source="exit-code",
+            )
         except OSError as exc:
-            if getattr(exc, "errno", None) in {errno.ENOENT, errno.EACCES, errno.ENOEXEC, errno.EISDIR}:
-                code = 126 if exc.errno in {errno.EACCES, errno.ENOEXEC, errno.EISDIR} else 127
-                return TestRun(exit_code=code, output=str(exc), outcomes={}, details={}, source="exit-code")
+            if getattr(exc, "errno", None) in {
+                errno.ENOENT,
+                errno.EACCES,
+                errno.ENOEXEC,
+                errno.EISDIR,
+            }:
+                code = (
+                    126
+                    if exc.errno in {errno.EACCES, errno.ENOEXEC, errno.EISDIR}
+                    else 127
+                )
+                return TestRun(
+                    exit_code=code,
+                    output=str(exc),
+                    outcomes={},
+                    details={},
+                    source="exit-code",
+                )
             raise
         output = ((proc.stdout or "") + (proc.stderr or "")).strip()
         outcomes: dict[str, str] = {}
@@ -256,7 +301,13 @@ def run_tests(command: str, cwd: Path, env: dict[str, str] | None = None) -> Tes
     if proc.returncode != 0 and not any(o in FAILING for o in outcomes.values()):
         # The command failed without naming a test: nothing per test can be trusted.
         source = "exit-code"
-    return TestRun(exit_code=proc.returncode, output=output, outcomes=outcomes, details=details, source=source)
+    return TestRun(
+        exit_code=proc.returncode,
+        output=output,
+        outcomes=outcomes,
+        details=details,
+        source=source,
+    )
 
 
 _OPTION_TAKES_VALUE = {"-p", "-o", "-k", "-m", "-c", "-W", "--override-ini", "-n"}
@@ -278,7 +329,11 @@ def select_pytest(command: str, nodes: list[str]) -> str | None:
 
     ``None`` when ``command`` is not pytest or ``nodes`` is empty / not selectable.
     """
-    cleaned = [node for node in nodes if node and ("::" in node or node.endswith(".py") or node.endswith("::"))]
+    cleaned = [
+        node
+        for node in nodes
+        if node and ("::" in node or node.endswith((".py", "::")))
+    ]
     if "pytest" not in command or not cleaned:
         return None
     parts = shlex.split(command)
@@ -288,13 +343,22 @@ def select_pytest(command: str, nodes: list[str]) -> str | None:
         part = parts[index]
         if part.startswith("-"):
             prefix.append(part)
-            if part in _OPTION_TAKES_VALUE and index + 1 < len(parts) and not parts[index + 1].startswith("-"):
+            if (
+                part in _OPTION_TAKES_VALUE
+                and index + 1 < len(parts)
+                and not parts[index + 1].startswith("-")
+            ):
                 index += 1
                 prefix.append(parts[index])
             index += 1
             continue
         base = part.rsplit("/", 1)[-1]
-        if base.startswith("python") or part == "-m" or base == "pytest" or part.endswith("pytest"):
+        if (
+            base.startswith("python")
+            or part == "-m"
+            or base == "pytest"
+            or part.endswith("pytest")
+        ):
             prefix.append(part)
             index += 1
             continue
@@ -371,14 +435,18 @@ def judge(run: TestRun, baseline: Baseline | None) -> Verdict:
     if run.ok and not run.failing:
         return Verdict(True, [], [], [])
     if baseline is None or not baseline.usable or run.source == "exit-code":
-        return Verdict(run.ok, run.failing or ([] if run.ok else ["(test command)"]), [], [])
+        return Verdict(
+            run.ok, run.failing or ([] if run.ok else ["(test command)"]), [], []
+        )
     before = baseline.failing
     preexisting = [test for test in run.failing if test in before]
     new = [test for test in run.failing if test not in before]
     missing: list[str] = []
     if run.source == "junit":
         missing = sorted(
-            test for test, outcome in baseline.outcomes.items() if outcome == "passed" and test not in run.outcomes
+            test
+            for test, outcome in baseline.outcomes.items()
+            if outcome == "passed" and test not in run.outcomes
         )
     return Verdict(not new and not missing, new, preexisting, missing)
 
@@ -391,8 +459,12 @@ def focus(run: TestRun, verdict: Verdict) -> str:
     for test in verdict.new:
         parts.append(f"FAILED {test}\n{run.details.get(test, '')}".rstrip())
     if verdict.missing:
-        shown = ", ".join(verdict.missing[:10]) + (" ..." if len(verdict.missing) > 10 else "")
-        parts.append(f"{len(verdict.missing)} tests that passed on the base did not run: {shown}")
+        shown = ", ".join(verdict.missing[:10]) + (
+            " ..." if len(verdict.missing) > 10 else ""
+        )
+        parts.append(
+            f"{len(verdict.missing)} tests that passed on the base did not run: {shown}"
+        )
     return "\n\n".join(parts) or run.output
 
 
@@ -400,14 +472,21 @@ def describe_preexisting(tests: list[str]) -> str:
     if not tests:
         return ""
     noun = "test" if len(tests) == 1 else "tests"
-    return f"{len(tests)} {noun} already failing on base, not caused by Conduit: " + ", ".join(tests)
+    return (
+        f"{len(tests)} {noun} already failing on base, not caused by Conduit: "
+        + ", ".join(tests)
+    )
 
 
 def base_tree(root: Path, ref: str, dest: Path) -> Path:
     """The repo's files at ``ref`` (git archive), so the baseline sees the base code."""
     archive = dest / "base.tar"
     with archive.open("wb") as fh:
-        subprocess.run(["git", "-C", str(root), "archive", "--format=tar", ref], stdout=fh, check=True)
+        subprocess.run(
+            ["git", "-C", str(root), "archive", "--format=tar", ref],
+            stdout=fh,
+            check=True,
+        )
     tree = dest / "tree"
     tree.mkdir()
     with tarfile.open(archive) as tar:
@@ -450,7 +529,7 @@ def record_baseline(
             try:
                 with collecting(tree, python_sources(tree), env) as hits:
                     run_tests(command, tree, env)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 hits = LineHitMap()
     return Baseline(
         command=command,
