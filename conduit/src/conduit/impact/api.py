@@ -675,11 +675,16 @@ def _dynamic_members(
         bindings, _stars = _bind_imports(module, package, tree)
         classes = by_module.get(module, {})
 
-        def resolve(expr: ast.AST) -> str:
+        def resolve(
+            expr: ast.AST,
+            *,
+            _classes: dict[str, str] = classes,
+            _bindings: dict[str, str] = bindings,
+        ) -> str:
             if isinstance(expr, ast.Name):
-                if expr.id in classes:
-                    return classes[expr.id]
-                bound = bindings.get(expr.id, "")
+                if expr.id in _classes:
+                    return _classes[expr.id]
+                bound = _bindings.get(expr.id, "")
                 return bound if bound in pool else ""
             if isinstance(expr, ast.Attribute):
                 base = resolve(expr.value)
@@ -687,7 +692,14 @@ def _dynamic_members(
                 return qual if qual in pool else ""
             return ""
 
-        def adopt(qual: str, attr: str, value: ast.AST | None) -> None:
+        def adopt(
+            qual: str,
+            attr: str,
+            value: ast.AST | None,
+            *,
+            _bindings: dict[str, str] = bindings,
+            _module: str = module,
+        ) -> None:
             if not qual or not _public(attr):
                 return
             method = f"{qual}.{attr}"
@@ -695,7 +707,7 @@ def _dynamic_members(
                 return
             source = ""
             if isinstance(value, ast.Name):
-                source = bindings.get(value.id) or f"{module}.{value.id}"
+                source = _bindings.get(value.id) or f"{_module}.{value.id}"
             elif isinstance(value, ast.Attribute):
                 source = resolve(value.value)
                 source = f"{source}.{value.attr}" if source else ""
@@ -1020,7 +1032,7 @@ def public_identifiers(paths: list[Path]) -> set[str]:
             continue
         try:
             api = load_api(candidate)
-        except Exception:
+        except Exception:  # noqa: BLE001, S112
             continue
         for qual, symbol in api.items():
             found.add(qual)
@@ -1223,9 +1235,7 @@ def _body_only_raises(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     for child in _walk_function(node):
         if isinstance(child, ast.Return):
             return False
-    if _raises_not_implemented(body[0].exc):
-        return False
-    return True
+    return not _raises_not_implemented(body[0].exc)
 
 
 def _strip_stub_preamble(body: list[ast.stmt]) -> list[ast.stmt]:
@@ -1772,7 +1782,7 @@ def _skipped(path: Path, root: Path) -> bool:
         parts = path.relative_to(root).parts
     except ValueError:
         parts = path.parts
-    if any(part.endswith(".dist-info") or part.endswith(".egg-info") for part in parts):
+    if any(part.endswith((".dist-info", ".egg-info")) for part in parts):
         return True
     return any(
         part in _SKIP_DIRS or part.startswith("_") and part != "__init__.py"
@@ -2818,7 +2828,7 @@ def _module_values(mods: dict[str, _Mod]) -> set[str]:
             targets: list[ast.AST] = []
             if isinstance(node, ast.Assign):
                 targets = list(node.targets)
-            elif isinstance(node, ast.AnnAssign) or isinstance(node, ast.AugAssign):
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
                 targets = [node.target]
             for target in targets:
                 if not isinstance(target, ast.Name):
@@ -2851,7 +2861,7 @@ def _assigned_value_locals(mods: dict[str, _Mod]) -> dict[str, set[str]]:
             targets: list[ast.AST] = []
             if isinstance(node, ast.Assign):
                 targets = list(node.targets)
-            elif isinstance(node, ast.AnnAssign) or isinstance(node, ast.AugAssign):
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
                 targets = [node.target]
             for target in targets:
                 if not isinstance(target, ast.Name):
