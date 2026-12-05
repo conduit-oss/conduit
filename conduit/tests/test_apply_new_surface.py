@@ -326,3 +326,108 @@ def test_correct_rewrite_still_passes(tmp_path: Path):
     text = (root / "mod.py").read_text(encoding="utf-8")
     assert "messages.create" in text
     assert "completions.create" not in text
+
+
+def test_recheck_impact_rejects_unbound_sdk_name(tmp_path: Path):
+    fixtures = _acmesdk_fixtures(tmp_path)
+    root = _repo(
+        tmp_path,
+        """\
+        def broken(client):
+            return client.completions.create(prompt="hi")
+        """,
+    )
+    bad = _edit("def broken(client):\n    return acmesdk.Client()\n")
+    client = FakeModelClient(responses=[bad, bad])
+    report = apply_sites(
+        sites_from_payload(_payload(line=2)),
+        ApplyConfig(
+            root=root,
+            settings=_settings(max_attempts=2),
+            write=True,
+            client=client,
+            fixtures=fixtures,
+            recheck_impact=True,
+            site_cleared=lambda *_a, **_k: True,
+        ),
+    )
+    result = report.results[0]
+    assert result.status == SiteStatus.NEEDS_HUMAN, (result.status, result.error)
+    assert "unbound" in (result.error or "")
+    assert "acmesdk" in (result.error or "")
+
+
+def test_recheck_impact_rejects_absent_import(tmp_path: Path):
+    fixtures = _acmesdk_fixtures(tmp_path)
+    root = _repo(
+        tmp_path,
+        """\
+        def broken(client):
+            return client.completions.create(prompt="hi")
+        """,
+    )
+    bad = _edit(
+        "def broken(client):\n    return Card()\n",
+        imports=["from acmesdk import Card"],
+    )
+    client = FakeModelClient(responses=[bad, bad])
+    report = apply_sites(
+        sites_from_payload(_payload(line=2)),
+        ApplyConfig(
+            root=root,
+            settings=_settings(max_attempts=2),
+            write=True,
+            client=client,
+            fixtures=fixtures,
+            recheck_impact=True,
+            site_cleared=lambda *_a, **_k: True,
+        ),
+    )
+    result = report.results[0]
+    assert result.status == SiteStatus.NEEDS_HUMAN, (result.status, result.error)
+    assert "Card" in (result.error or "")
+    assert SURFACE_FAILURE in (result.error or "") or IMPORTS_FAILURE in (
+        result.error or ""
+    )
+
+
+def test_recheck_impact_correct_rewrite_still_passes(tmp_path: Path):
+    fixtures = _acmesdk_fixtures(tmp_path)
+    root = _repo(
+        tmp_path,
+        """\
+        def broken(client):
+            return client.completions.create(prompt="hi", max_tokens_to_sample=2)
+        """,
+    )
+    good = _edit(
+        "def broken(client):\n"
+        '    return client.messages.create(model="hi", max_tokens=2)\n'
+    )
+    client = FakeModelClient(responses=[good, "switched to messages.create"])
+    report = apply_sites(
+        sites_from_payload(
+            _payload(
+                line=2,
+                symbol="acmesdk.Client.messages.create",
+            )
+        ),
+        ApplyConfig(
+            root=root,
+            settings=_settings(max_attempts=2),
+            write=True,
+            client=client,
+            fixtures=fixtures,
+            recheck_impact=True,
+            site_cleared=lambda *_a, **_k: True,
+        ),
+    )
+    result = report.results[0]
+    assert result.status == SiteStatus.FIXED_UNVERIFIED, (
+        result.status,
+        result.error,
+        result.why,
+    )
+    text = (root / "mod.py").read_text(encoding="utf-8")
+    assert "messages.create" in text
+    assert "completions.create" not in text

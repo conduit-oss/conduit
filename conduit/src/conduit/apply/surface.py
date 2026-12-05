@@ -106,6 +106,7 @@ def surface_findings(
     allow_network: bool = False,
     symbol: str = "",
     inventory: Iterable[str] = (),
+    names_only: bool = False,
 ) -> list[str]:
     surface, wheel = load_new_surface(
         dependency,
@@ -147,6 +148,8 @@ def surface_findings(
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             if node.id not in bound and node.id not in _BUILTIN_NAMES:
                 findings.append(_unbound_feedback(node.id, surface, top))
+        elif names_only:
+            continue
         elif isinstance(node, ast.Attribute):
             chain = _attr_chain(node)
             if not chain:
