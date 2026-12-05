@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 # Shared chat-completions gateway (Token Factory intro / switch docs).
 DEFAULT_BASE_URL = "https://api.tokenfactory.nebius.com/v1/"
 # Large model for proposing function-scoped diffs (catalog: Nemotron-3-Ultra).
-DEFAULT_MODEL = "nvidia/Nemotron-3-Ultra-550b-a55b"
+DEFAULT_MODEL = "zai-org/GLM-5.3"
 # Small/fast model for cheap checks and one-line summaries (catalog: Nano).
 DEFAULT_MODEL_SMALL = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B"
 
