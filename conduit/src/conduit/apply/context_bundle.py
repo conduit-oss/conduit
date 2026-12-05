@@ -12,6 +12,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from conduit.apply.api_diff import (
+    ApiDiffEntry,
+    api_diff_as_dicts,
+    build_api_diff,
+    format_api_diff,
+)
 from conduit.apply.context import (
     ContextError,
     enclosing_function,
@@ -23,6 +29,7 @@ from conduit.apply.signatures import format_usage_example_block, usage_examples_
 
 ENV_TOKEN_LIMIT = "CONDUIT_CONTEXT_TOKEN_LIMIT"
 DEFAULT_TOKEN_LIMIT = 8_000
+CALL_SITE_RADIUS = 15
 
 
 @dataclass(frozen=True)
@@ -51,6 +58,8 @@ class BundleSite:
     imports: str = ""
     downstream: tuple[dict[str, Any], ...] = ()
     edited: bool = False
+    call_site_snippet: str = ""
+    test_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -87,6 +96,8 @@ class ContextBundle:
     approx_tokens: int
     sdk_inventory: tuple[str, ...] = ()
     new_usage_example: str = ""
+    api_diff: tuple[ApiDiffEntry, ...] = ()
+    api_diff_text: str = ""
 
 
 def build_context_bundle(packet: Any, slice_: Any, project: Any) -> ContextBundle:
@@ -114,46 +125,62 @@ def build_context_bundle(packet: Any, slice_: Any, project: Any) -> ContextBundl
         package, symbols, assembled, change, project_ctx.new_search_path
     )
     new_usage_example = _usage_example_for(symbols, change, project_ctx.new_search_path)
+    api_diff = _api_diff_for(
+        package,
+        symbols,
+        change,
+        old_sigs,
+        project_ctx.old_search_path,
+        project_ctx.new_search_path,
+        sdk_inventory,
+    )
+    api_diff_text = format_api_diff(api_diff)
     limit = _token_limit(project_ctx)
     sites = assembled
+    guide_out = guide
+    usage_out = new_usage_example
     tokens = _estimate_tokens(
         change,
-        guide,
+        guide_out,
         sites,
         old_sigs,
         new_sigs,
         test_command,
         protected,
         sdk_inventory,
-        new_usage_example,
+        usage_out,
+        api_diff_text,
     )
     if limit is not None and tokens > limit:
-        sites = _degrade_sites(
-            sites,
+        guide_out, usage_out, sites, api_diff_text = _fit_to_budget(
             change,
-            guide,
+            guide_out,
+            sites,
             old_sigs,
             new_sigs,
             test_command,
             protected,
             limit,
             sdk_inventory,
-            new_usage_example,
+            usage_out,
+            api_diff,
+            api_diff_text,
         )
         tokens = _estimate_tokens(
             change,
-            guide,
+            guide_out,
             sites,
             old_sigs,
             new_sigs,
             test_command,
             protected,
             sdk_inventory,
-            new_usage_example,
+            usage_out,
+            api_diff_text,
         )
     return ContextBundle(
         change=change,
-        guide=guide,
+        guide=guide_out,
         sites=sites,
         old_signatures=old_sigs,
         new_signatures=new_sigs,
@@ -161,7 +188,9 @@ def build_context_bundle(packet: Any, slice_: Any, project: Any) -> ContextBundl
         protected_paths=protected,
         approx_tokens=tokens,
         sdk_inventory=sdk_inventory,
-        new_usage_example=new_usage_example,
+        new_usage_example=usage_out,
+        api_diff=api_diff,
+        api_diff_text=api_diff_text,
     )
 
 
@@ -399,16 +428,41 @@ def _qualify(package: str, symbol: str) -> str:
 def _assemble_site(root: Path, site: BundleSite) -> BundleSite:
     path = root / site.path
     if not path.is_file():
-        return site
+        return BundleSite(
+            path=site.path,
+            line=site.line,
+            expr=site.expr,
+            symbol=site.symbol,
+            edited=site.edited,
+            test_files=_test_files_for(root, site),
+        )
     source = path.read_text(encoding="utf-8", errors="replace")
+    snippet = _call_site_snippet(source, site.line)
+    test_files = _test_files_for(root, site)
     try:
         span = enclosing_function(source, site.line) or module_statement(
             source, site.line
         )
     except ContextError:
-        return site
+        return BundleSite(
+            path=site.path,
+            line=site.line,
+            expr=site.expr,
+            symbol=site.symbol,
+            call_site_snippet=snippet,
+            test_files=test_files,
+            edited=site.edited,
+        )
     if span is None:
-        return site
+        return BundleSite(
+            path=site.path,
+            line=site.line,
+            expr=site.expr,
+            symbol=site.symbol,
+            call_site_snippet=snippet,
+            test_files=test_files,
+            edited=site.edited,
+        )
     name, body, start, end = span
     signature = _function_signature_text(body, name)
     imports = module_imports(source)
@@ -424,7 +478,72 @@ def _assemble_site(root: Path, site: BundleSite) -> BundleSite:
         imports=imports,
         downstream=downstream,
         edited=site.edited,
+        call_site_snippet=snippet,
+        test_files=test_files,
     )
+
+
+def _call_site_snippet(
+    source: str, line: int, *, radius: int = CALL_SITE_RADIUS
+) -> str:
+    lines = source.splitlines()
+    if not lines or line <= 0:
+        return ""
+    start = max(1, line - radius)
+    end = min(len(lines), line + radius)
+    chunk = lines[start - 1 : end]
+    numbered = [f"{start + index}: {text}" for index, text in enumerate(chunk)]
+    return "\n".join(numbered)
+
+
+def _test_files_for(root: Path, site: BundleSite) -> tuple[str, ...]:
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add(rel: str) -> None:
+        text = rel.replace("\\", "/")
+        if text and text not in seen:
+            seen.add(text)
+            found.append(text)
+
+    stem = Path(site.path).stem
+    module = Path(site.path).with_suffix("").as_posix().replace("/", ".")
+    for path in sorted(root.rglob("*.py")):
+        try:
+            rel = path.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        name = path.name
+        if not (
+            name.startswith("test_")
+            or name.endswith("_test.py")
+            or "/tests/" in f"/{rel}"
+            or rel.startswith("tests/")
+        ):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if (
+            stem
+            and (
+                f"import {stem}" in text
+                or f"from {stem} " in text
+                or f"from {module} " in text
+                or f"import {module}" in text
+            )
+        ) or (site.symbol and site.symbol.rsplit(".", 1)[-1] in text):
+            add(rel)
+    if not found:
+        for path in sorted(root.rglob("test_*.py")):
+            try:
+                add(path.relative_to(root).as_posix())
+            except ValueError:
+                continue
+            if len(found) >= 8:
+                break
+    return tuple(found[:12])
 
 
 def _function_signature_text(body: str, name: str) -> str:
@@ -849,6 +968,7 @@ def _estimate_tokens(
     protected_paths: Sequence[str],
     sdk_inventory: Sequence[str] = (),
     new_usage_example: str = "",
+    api_diff_text: str = "",
 ) -> int:
     chunks: list[str] = [
         change.kind,
@@ -861,6 +981,7 @@ def _estimate_tokens(
         *protected_paths,
         format_inventory_line(sdk_inventory),
         new_usage_example,
+        api_diff_text,
     ]
     for site in sites:
         chunks.extend(
@@ -873,6 +994,8 @@ def _estimate_tokens(
                 site.function_source,
                 site.function_signature,
                 site.imports,
+                site.call_site_snippet,
+                *site.test_files,
             ]
         )
         for item in site.downstream:
@@ -886,6 +1009,134 @@ def _estimate_tokens(
     return max(1, (total + 3) // 4) if total else 0
 
 
+def _api_diff_for(
+    package: str,
+    symbols: Sequence[str],
+    change: BundleChange,
+    old_signatures: Mapping[str, SignatureInfo],
+    old_search_path: Sequence[str | Path],
+    new_search_path: Sequence[str | Path],
+    sdk_inventory: Sequence[str],
+) -> tuple[ApiDiffEntry, ...]:
+    old_syms = [item for item in symbols if item]
+    if change.old and change.old not in old_syms:
+        old_syms.insert(0, change.old)
+    old_sig_map = {
+        name: info.signature for name, info in old_signatures.items() if info.signature
+    }
+    try:
+        return build_api_diff(
+            old_symbols=old_syms,
+            old_signatures=old_sig_map,
+            package=package,
+            old_search_path=old_search_path or None,
+            new_search_path=new_search_path or None,
+            new_inventory=sdk_inventory,
+        )
+    except Exception:  # noqa: BLE001
+        return ()
+
+
+def _fit_to_budget(
+    change: BundleChange,
+    guide: BundleGuide,
+    sites: Sequence[BundleSite],
+    old_signatures: Mapping[str, SignatureInfo],
+    new_signatures: Mapping[str, SignatureInfo],
+    test_command: str,
+    protected_paths: Sequence[str],
+    limit: int,
+    sdk_inventory: Sequence[str],
+    new_usage_example: str,
+    api_diff: Sequence[ApiDiffEntry],
+    api_diff_text: str,
+) -> tuple[BundleGuide, str, tuple[BundleSite, ...], str]:
+    guide_out = guide
+    usage_out = new_usage_example
+    sites_out = tuple(sites)
+    diff_text = api_diff_text
+
+    def tokens() -> int:
+        return _estimate_tokens(
+            change,
+            guide_out,
+            sites_out,
+            old_signatures,
+            new_signatures,
+            test_command,
+            protected_paths,
+            sdk_inventory,
+            usage_out,
+            diff_text,
+        )
+
+    if tokens() > limit and usage_out:
+        usage_out = ""
+    if tokens() > limit and guide_out.examples:
+        guide_out = BundleGuide(text=guide_out.text, examples=())
+    if tokens() > limit:
+        sites_out = _degrade_sites(
+            sites_out,
+            change,
+            guide_out,
+            old_signatures,
+            new_signatures,
+            test_command,
+            protected_paths,
+            limit,
+            sdk_inventory,
+            usage_out,
+            diff_text,
+        )
+    if tokens() > limit and diff_text:
+        diff_text = format_api_diff(api_diff, max_chars=max(200, limit))
+    return guide_out, usage_out, sites_out, diff_text
+
+
+def ordered_prompt_sections(bundle: ContextBundle) -> dict[str, Any]:
+    task = {
+        "change": {
+            "kind": bundle.change.kind,
+            "old": bundle.change.old,
+            "new": bundle.change.new,
+            "detail": bundle.change.detail,
+        },
+        "guide": bundle.guide.text,
+    }
+    api_diff = bundle.api_diff_text or format_api_diff(bundle.api_diff)
+    call_sites = [
+        {
+            "path": site.path,
+            "line": site.line,
+            "expr": site.expr,
+            "symbol": site.symbol,
+            "snippet": site.call_site_snippet or site.function_source,
+            "imports": site.imports,
+        }
+        for site in bundle.sites
+    ]
+    tests = {
+        "test_command": bundle.test_command,
+        "test_files": sorted(
+            {name for site in bundle.sites for name in site.test_files if name}
+            | set(bundle.protected_paths)
+        ),
+    }
+    examples = {
+        "guide_examples": list(bundle.guide.examples),
+        "new_usage_example": bundle.new_usage_example,
+        "sdk_inventory": list(bundle.sdk_inventory),
+        "api_diff": api_diff_as_dicts(bundle.api_diff),
+    }
+    return {
+        "task": task,
+        "api_diff": api_diff,
+        "call_sites": call_sites,
+        "tests": tests,
+        "examples": examples,
+    }
+
+
 def _degrade_sites(
     sites: Sequence[BundleSite],
     change: BundleChange,
@@ -897,12 +1148,13 @@ def _degrade_sites(
     limit: int,
     sdk_inventory: Sequence[str] = (),
     new_usage_example: str = "",
+    api_diff_text: str = "",
 ) -> tuple[BundleSite, ...]:
     current = list(sites)
     distant_indexes = [index for index, site in enumerate(current) if not site.edited]
     for index in distant_indexes:
         site = current[index]
-        if not site.function_source:
+        if not site.function_source and not site.call_site_snippet:
             continue
         current[index] = BundleSite(
             path=site.path,
@@ -915,6 +1167,8 @@ def _degrade_sites(
             imports=site.imports,
             downstream=(),
             edited=False,
+            call_site_snippet=site.call_site_snippet,
+            test_files=site.test_files,
         )
         tokens = _estimate_tokens(
             change,
@@ -926,6 +1180,7 @@ def _degrade_sites(
             protected_paths,
             sdk_inventory,
             new_usage_example,
+            api_diff_text,
         )
         if tokens <= limit:
             break

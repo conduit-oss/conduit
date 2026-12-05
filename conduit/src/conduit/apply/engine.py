@@ -3499,7 +3499,11 @@ def _with_return_shape_hint(message: str, pack: ContextPack) -> str:
 
 
 def _reject_incomplete_return_shape(
-    pack: ContextPack, patched: str, span: tuple[int, int]
+    pack: ContextPack,
+    patched: str,
+    span: tuple[int, int],
+    *,
+    enforce: bool = False,
 ) -> None:
     """Require nested return_shape paths when the note publishes them.
 
@@ -3507,7 +3511,7 @@ def _reject_incomplete_return_shape(
     subscript on the call / a name bound from it). Alias lines, bare
     ``return <call>`` pass-throughs, and assignment targets are skipped.
     """
-    if apply_mode() != "legacy":
+    if not enforce and apply_mode() != "legacy":
         return
     if not span_consumes_call_result(
         pack.full_source, pack.function_start_line, pack.function_end_line
@@ -3548,7 +3552,11 @@ def _return_path_covered(block: str, path: str) -> bool:
 
 
 def _drop_fresh_literal_kwargs(
-    pack: ContextPack, patched: str, span: tuple[int, int]
+    pack: ContextPack,
+    patched: str,
+    span: tuple[int, int],
+    *,
+    enforce: bool = False,
 ) -> str:
     """Remove invented optional kwargs the old call never passed.
 
@@ -3560,7 +3568,7 @@ def _drop_fresh_literal_kwargs(
     """
     import ast
 
-    if apply_mode() != "legacy":
+    if not enforce and apply_mode() != "legacy":
         return patched
     shape = (
         pack.release_diff.get("return_shape")
@@ -3742,14 +3750,18 @@ def _sdk_inventory(site: ImpactSite, pack: ContextPack) -> tuple[list[str], list
 
 
 def _reject_leftover_removed_symbol(
-    site: ImpactSite, patched: str, span: tuple[int, int]
+    site: ImpactSite,
+    patched: str,
+    span: tuple[int, int],
+    *,
+    enforce: bool = False,
 ) -> None:
     """Fail when the rewritten span still names the removed attribute (Load or Store).
 
     Monkeypatch assignment targets (``ast.Store``) are included: leaving
     ``pkg.Removed.method = ...`` while reporting the site fixed is rejected.
     """
-    if apply_mode() != "legacy":
+    if not enforce and apply_mode() != "legacy":
         return
     if site.kind not in {"removed", "renamed"}:
         return
@@ -3811,14 +3823,16 @@ def _removed_exception_candidate(pack: ContextPack) -> str:
     return ""
 
 
-def _reject_dropped_exception_candidate(pack: ContextPack, patched: str) -> None:
+def _reject_dropped_exception_candidate(
+    pack: ContextPack, patched: str, *, enforce: bool = False
+) -> None:
     """Reject bare Exception / dropped names when impact listed an exception replacement.
 
     When there is no candidate, existing behaviour is unchanged.
     A use of the replacement counts when the new leaf appears as a ``Name`` or as
     the last attribute of an ``ast.Attribute`` chain anywhere in the patched file.
     """
-    if apply_mode() != "legacy":
+    if not enforce and apply_mode() != "legacy":
         return
     candidate = _removed_exception_candidate(pack)
     if not candidate:
@@ -3879,14 +3893,18 @@ def _except_type_leaves(node: ast.AST) -> set[str]:
 
 
 def _reject_missing_await(
-    pack: ContextPack, patched: str, span: tuple[int, int]
+    pack: ContextPack,
+    patched: str,
+    span: tuple[int, int],
+    *,
+    enforce: bool = False,
 ) -> None:
     """Fail when an async candidate is called without await inside ``async def``.
 
     Sync callers are not required to insert ``await``. Calls wrapped in
     ``asyncio.run`` / ``create_task`` / ``ensure_future`` count as handled.
     """
-    if apply_mode() != "legacy":
+    if not enforce and apply_mode() != "legacy":
         return
     async_symbols = {
         str(item.get("symbol") or "").strip()
@@ -4155,12 +4173,14 @@ def _repo_helpers(
         return []
 
 
-def _constant_values(config: ApplyConfig, site: ImpactSite) -> dict[str, str]:
+def _constant_values(
+    config: ApplyConfig, site: ImpactSite, *, enforce: bool = False
+) -> dict[str, str]:
     """The literal a flagged constant held in the old release, and in the new one if it changed.
 
     A removed constant otherwise reaches the prompt as a bare name; its old
     value is what a faithful inline replacement has to reproduce."""
-    if apply_mode() != "legacy":
+    if not enforce and apply_mode() != "legacy":
         return {}
     if not config.recheck_impact or not site.symbol or not site.from_version:
         return {}
