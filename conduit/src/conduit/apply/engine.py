@@ -43,6 +43,7 @@ from conduit.apply.inventory import (
     is_imports_failure,
     unknown_sdk_imports,
 )
+from conduit.apply.mode import apply_mode
 from conduit.apply.nonecheck import NONE_CHECK
 from conduit.apply.models import ContextPack, ImpactSite, SiteResult, SiteStatus
 from conduit.apply.plain import plain_why
@@ -2991,6 +2992,8 @@ def _reject_incomplete_return_shape(
     subscript on the call / a name bound from it). Alias lines, bare
     ``return <call>`` pass-throughs, and assignment targets are skipped.
     """
+    if apply_mode() != "legacy":
+        return
     if not span_consumes_call_result(
         pack.full_source, pack.function_start_line, pack.function_end_line
     ):
@@ -3036,6 +3039,8 @@ def _drop_fresh_literal_kwargs(pack: ContextPack, patched: str, span: tuple[int,
     """
     import ast
 
+    if apply_mode() != "legacy":
+        return patched
     shape = pack.release_diff.get("return_shape") if isinstance(pack.release_diff, dict) else None
     if not isinstance(shape, dict) or not shape:
         return patched
@@ -3221,6 +3226,8 @@ def _reject_leftover_removed_symbol(
     Monkeypatch assignment targets (``ast.Store``) are included: leaving
     ``pkg.Removed.method = ...`` while reporting the site fixed is rejected.
     """
+    if apply_mode() != "legacy":
+        return
     if site.kind not in {"removed", "renamed"}:
         return
     want = (site.expr or "").strip()
@@ -3286,6 +3293,8 @@ def _reject_dropped_exception_candidate(pack: ContextPack, patched: str) -> None
     A use of the replacement counts when the new leaf appears as a ``Name`` or as
     the last attribute of an ``ast.Attribute`` chain anywhere in the patched file.
     """
+    if apply_mode() != "legacy":
+        return
     candidate = _removed_exception_candidate(pack)
     if not candidate:
         return
@@ -3352,6 +3361,8 @@ def _reject_missing_await(
     Sync callers are not required to insert ``await``. Calls wrapped in
     ``asyncio.run`` / ``create_task`` / ``ensure_future`` count as handled.
     """
+    if apply_mode() != "legacy":
+        return
     async_symbols = {
         str(item.get("symbol") or "").strip()
         for item in pack.candidates
@@ -3591,6 +3602,8 @@ def _constant_values(config: ApplyConfig, site: ImpactSite) -> dict[str, str]:
 
     A removed constant otherwise reaches the prompt as a bare name; its old
     value is what a faithful inline replacement has to reproduce."""
+    if apply_mode() != "legacy":
+        return {}
     if not config.recheck_impact or not site.symbol or not site.from_version:
         return {}
     try:
