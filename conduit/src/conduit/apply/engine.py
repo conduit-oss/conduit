@@ -725,9 +725,7 @@ def _apply_batch(
             if not _covering_test_passed(
                 config, scratch, originals, accepted[key], report.final_outcomes
             ):
-                missed = (
-                    "No covering test passed in the final full suite, so this fix is unproven."
-                )
+                missed = "No covering test passed in the final full suite, so this fix is unproven."
                 if why and why not in missed:
                     missed = f"{missed} The change: {why}"
                 if note and note not in missed:

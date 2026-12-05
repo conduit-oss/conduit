@@ -37,7 +37,7 @@ from conduit.apply.testmap import LineHitMap, collecting, python_sources
 FAILING = ("failed", "error")
 #: Shell / OS exit codes when the test command never started.
 _SPAWN_EXIT = frozenset({126, 127})
-_SUMMARY = re.compile(r"^(FAILED|ERROR) (\S+)(?: - .*)?$", re.M)
+_SUMMARY = re.compile(r"^(FAILED|ERROR) (\S+)(?: - .*)?$", re.MULTILINE)
 _EXC_LINE = re.compile(
     r"^([A-Za-z_][\w.]*(?:Error|Exception|Warning|Exit|Interrupt|Failure))\s*:\s*(.*)$",
     re.MULTILINE,
@@ -199,7 +199,7 @@ class Baseline:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Baseline":
+    def from_dict(cls, data: dict[str, Any]) -> Baseline:
         return cls(
             command=str(data.get("command") or ""),
             exit_code=int(data.get("exit_code") or 0),
@@ -211,7 +211,7 @@ class Baseline:
         )
 
     @classmethod
-    def load(cls, path: Path) -> "Baseline":
+    def load(cls, path: Path) -> Baseline:
         return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
 
@@ -329,7 +329,7 @@ def select_pytest(command: str, nodes: list[str]) -> str | None:
 
     ``None`` when ``command`` is not pytest or ``nodes`` is empty / not selectable.
     """
-    cleaned = [node for node in nodes if node and ("::" in node or node.endswith(".py") or node.endswith("::"))]
+    cleaned = [node for node in nodes if node and ("::" in node or node.endswith((".py", "::")))]
     if "pytest" not in command or not cleaned:
         return None
     parts = shlex.split(command)
@@ -458,7 +458,7 @@ def record_baseline(
             try:
                 with collecting(tree, python_sources(tree), env) as hits:
                     run_tests(command, tree, env)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 hits = LineHitMap()
     signatures = {
         test: failure_signature(run.details.get(test, ""))
