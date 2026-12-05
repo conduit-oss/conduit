@@ -56,6 +56,7 @@ from conduit.apply.inventory import (
     import_feedback,
     inventory_token_estimate,
     is_imports_failure,
+    package_root,
     unknown_sdk_imports,
 )
 from conduit.apply.models import ContextPack, ImpactSite, SiteResult, SiteStatus
@@ -4094,7 +4095,29 @@ def _grounded_sdk_names(pack: ContextPack) -> set[str]:
         "\n".join(pack.imports),
     ):
         allowed |= _python_identifier_leaves(blob or "")
+    allowed |= _public_export_leaves(pack)
     return {name for name in allowed if name}
+
+
+def _public_export_leaves(pack: ContextPack) -> set[str]:
+    top = package_root(pack.site.dependency)
+    if not top:
+        return set()
+    found: set[str] = set()
+    for raw in pack.sdk_allowlist or ():
+        parts = [
+            part.split("(", 1)[0]
+            for part in str(raw).replace("()", ".").split(".")
+            if part
+        ]
+        if len(parts) < 2 or parts[0] != top:
+            continue
+        if len(parts) == 2:
+            found.add(parts[1])
+        elif len(parts) == 3:
+            found.add(parts[1])
+            found.add(parts[2])
+    return {name for name in found if name and name.isidentifier()}
 
 
 def _path_leaves(symbol: str) -> set[str]:
