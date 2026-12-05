@@ -31,7 +31,7 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "- If feedback says a value has the wrong type or lacks an attribute in the new\n"
         "  release, build or read a value of the expected type inside this function from\n"
         "  its own inputs (helpers outside this function keep their current types).\n"
-        "- When a candidate has \"async\": true (or its signature starts with \"async \"),\n"
+        '- When a candidate has "async": true (or its signature starts with "async "),\n'
         "  it is a coroutine function: call it with await inside an async def. Do not\n"
         "  return the bare coroutine. A sync def caller must not insert await.\n"
         "- When rewriting an assignment or alias of a removed callable, an instance-path\n"
@@ -51,8 +51,26 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "- When release-diff / candidates name a replacement for a removed exception class,\n"
         "  catch that type (import it); do not widen the handler to bare Exception or\n"
         "  BaseException, and do not drop the name without using the replacement.\n"
+    )
+    if (
+        pack.site.kind in {"removed", "renamed"}
+        and not pack.candidates
+        and not (pack.site.new_signature or "").strip()
+    ):
+        system += (
+            "- There is no known replacement for this removed API in the release evidence.\n"
+            "  Do not invent an SDK call or alias. Leave the site for a human; do not guess.\n"
         )
-    shape = pack.release_diff.get("return_shape") if isinstance(pack.release_diff, dict) else None
+    elif pack.site.kind in {"removed", "renamed"} and pack.candidates:
+        system += (
+            "- For this removal, call only a listed candidate (or keep names already in the\n"
+            "  old code). Do not invent other SDK APIs.\n"
+        )
+    shape = (
+        pack.release_diff.get("return_shape")
+        if isinstance(pack.release_diff, dict)
+        else None
+    )
     if isinstance(shape, dict) and shape.get("attributes"):
         fields = ", ".join(str(item) for item in shape.get("attributes") or [] if item)
         system += (
@@ -67,7 +85,9 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
             "  attributes named in the release-diff / return_shape note when indexing the\n"
             "  result. Do not change call arguments unless a parameter was renamed or removed.\n"
         )
-    if is_import_span(pack.full_source, pack.function_start_line, pack.function_end_line):
+    if is_import_span(
+        pack.full_source, pack.function_start_line, pack.function_end_line
+    ):
         system += (
             "- This site is an import statement: function_source must contain ONLY the\n"
             "  rewritten import statement(s) for this span. Do not rewrite calls, functions,\n"
@@ -135,20 +155,21 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
     if helpers:
         # Read-only: shows how this function's inputs are shaped.
         user["helpers_called_read_only"] = helpers
-    body = (
-        "Context pack (JSON):\n"
-        f"{json.dumps(user, indent=2)}\n\n"
-    )
+    body = f"Context pack (JSON):\n{json.dumps(user, indent=2)}\n\n"
     # Compact one-liner outside the indented JSON so inventory does not balloon tokens.
     if inventory_line:
         body += inventory_line + "\n\n"
     body += "Return JSON with function_source and new_imports that fixes the flagged call site."
     if feedback:
-        body += f"\n\nPrevious attempt failed:\n{feedback}\nRetry with a corrected rewrite."
+        body += (
+            f"\n\nPrevious attempt failed:\n{feedback}\nRetry with a corrected rewrite."
+        )
     return [("system", system), ("user", body)]
 
 
-def same_file_helpers(pack: ContextPack, *, limit: int = 3, max_lines: int = 40) -> list[str]:
+def same_file_helpers(
+    pack: ContextPack, *, limit: int = 3, max_lines: int = 40
+) -> list[str]:
     """Sources of functions in the same file that the flagged function calls."""
     import ast
 
@@ -163,7 +184,11 @@ def same_file_helpers(pack: ContextPack, *, limit: int = 3, max_lines: int = 40)
             and pack.function_start_line <= node.lineno <= pack.function_end_line
         ):
             func = node.func
-            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            name = (
+                func.attr
+                if isinstance(func, ast.Attribute)
+                else getattr(func, "id", "")
+            )
             if name and name != pack.function_name and name not in called:
                 called.append(name)
     lines = pack.full_source.splitlines()
@@ -183,10 +208,8 @@ def same_file_helpers(pack: ContextPack, *, limit: int = 3, max_lines: int = 40)
 
 
 def summarize_messages(pack: ContextPack, diff: str) -> list[tuple[str, str]]:
-    system = "Reply with one short sentence explaining why this change fixes the call site."
-    user = (
-        f"Change: {pack.site.change}\n"
-        f"Expr: {pack.site.expr}\n"
-        f"Diff:\n{diff}\n"
+    system = (
+        "Reply with one short sentence explaining why this change fixes the call site."
     )
+    user = f"Change: {pack.site.change}\nExpr: {pack.site.expr}\nDiff:\n{diff}\n"
     return [("system", system), ("user", user)]
