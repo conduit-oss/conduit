@@ -341,10 +341,10 @@ def test_loop_escalates_repeated_check_failure(tmp_path: Path):
     )
 
 
-def test_loop_mode_wired_through_apply_sites(
+def test_loop_mode_is_default_through_apply_sites(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.setenv("CONDUIT_APPLY_MODE", "loop")
+    monkeypatch.delenv("CONDUIT_APPLY_MODE", raising=False)
     root = _repo(tmp_path)
     site = _site()
     client = FakeModelClient(responses=[_plan(), _files_edit(_fixed_app())])
@@ -358,6 +358,7 @@ def test_loop_mode_wired_through_apply_sites(
             write=True,
         ),
     )
+    assert apply_mode() == "loop"
     assert report.results[0].status == SiteStatus.FIXED_VERIFIED
     assert "new_call" in (root / "app.py").read_text(encoding="utf-8")
 
@@ -382,6 +383,7 @@ def test_legacy_mode_unchanged_path(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             write=True,
         ),
     )
+    assert apply_mode() == "legacy"
     assert report.results[0].status in {
         SiteStatus.FIXED_UNVERIFIED,
         SiteStatus.FIXED_VERIFIED,

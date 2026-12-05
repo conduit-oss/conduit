@@ -54,3 +54,8 @@ def _conduit_analysis_cache(tmp_path_factory: pytest.TempPathFactory) -> None:
     except Exception:
         pass
     yield
+
+
+@pytest.fixture(autouse=True)
+def _apply_mode_legacy_in_unit_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CONDUIT_APPLY_MODE", "legacy")
