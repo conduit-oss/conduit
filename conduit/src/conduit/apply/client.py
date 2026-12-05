@@ -98,11 +98,13 @@ class TokenFactoryClient:
         payload: dict[str, Any] = {
             "model": model,
             "messages": [{"role": m.role, "content": m.content} for m in turns],
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            # Required for Nemotron: reasoning otherwise fills the token budget.
-            "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
         }
+        if "api.openai.com" in url:
+            payload["max_completion_tokens"] = max_tokens
+        else:
+            payload["max_tokens"] = max_tokens
+            payload["temperature"] = temperature
+            payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",

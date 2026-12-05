@@ -11,11 +11,11 @@ import os
 from dataclasses import dataclass, field
 
 # Shared chat-completions gateway (Token Factory intro / switch docs).
-DEFAULT_BASE_URL = "https://api.tokenfactory.nebius.com/v1/"
+DEFAULT_BASE_URL = "https://api.openai.com/v1/"
 # Large model for proposing function-scoped diffs (catalog: Nemotron-3-Ultra).
-DEFAULT_MODEL = "zai-org/GLM-5.3"
+DEFAULT_MODEL = "gpt-6.1-terra"
 # Small/fast model for cheap checks and one-line summaries (catalog: Nano).
-DEFAULT_MODEL_SMALL = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B"
+DEFAULT_MODEL_SMALL = "gpt-6-luna"
 
 ENV_API_KEY = "NEBIUS_API_KEY"
 ENV_BASE_URL = "CONDUIT_APPLY_BASE_URL"
@@ -72,7 +72,7 @@ class TokenFactorySettings:
         enable_thinking: bool | None = None,
         enable_thinking_small: bool | None = None,
     ) -> TokenFactorySettings:
-        key = api_key if api_key is not None else os.environ.get(ENV_API_KEY, "")
+        key = api_key if api_key is not None else (os.environ.get("OPENAI_API_KEY") or os.environ.get(ENV_API_KEY, ""))
         # Never echo the key; callers must not log it.
         return cls(
             base_url=(base_url or os.environ.get(ENV_BASE_URL) or DEFAULT_BASE_URL).rstrip("/")
