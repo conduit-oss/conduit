@@ -524,6 +524,9 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             if kw:
                 shown = ", ".join(repr(name) for name in kw)
                 review = f"{review}, {shown}" if review else f"drops {shown}"
+            model_review = (accepted[key].get("needs_review") or "").strip()
+            if model_review:
+                review = f"{review} {model_review}".strip() if review else model_review
             if review and why and why not in review:
                 review = f"{review} {why}"
             if review:
@@ -1372,7 +1375,12 @@ def _clamp_import_site_edit(pack: ContextPack, edit: ModelEdit, config: ApplyCon
     if whole_file:
         # Whole-file answer: do not also rewrite calls via line_edits.
         kept_edits = ()
-    return ModelEdit(function_source=clamped, new_imports=edit.new_imports, line_edits=kept_edits)
+    return ModelEdit(
+        function_source=clamped,
+        new_imports=edit.new_imports,
+        line_edits=kept_edits,
+        needs_review=edit.needs_review,
+    )
 
 
 def _has_non_import_stmts(function_source: str) -> bool:
@@ -1548,9 +1556,13 @@ def _apply_one(
                 unproven = _uncovered_why(record, site.path, pack.full_source, block, why)
                 if unproven:
                     status, why = SiteStatus.FIXED_NOT_COVERED, unproven
+            review_reason = (edit.needs_review or "").strip()
+            if review_reason and config.routes is None:
+                status = SiteStatus.FIXED_NEEDS_REVIEW
+                why = f"{review_reason} {why}".strip() if why.strip() else review_reason
             if config.write:
                 _write_file(config.root, site.path, patched)
-            sink.update(edit=edit, block=block)
+            sink.update(edit=edit, block=block, needs_review=review_reason)
             sink["tokens"] = site_tokens
             sink["flows"] = flows
             return SiteResult(

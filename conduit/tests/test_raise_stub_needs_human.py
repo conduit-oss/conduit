@@ -80,7 +80,12 @@ def test_r1_prompt_offers_needs_human_reply(tmp_path: Path):
     pack = build_context_pack(root, sites_from_payload(_impact(line=4))[0])
     system, user = (text for _role, text in propose_messages(pack))
     assert '"needs_human"' in system
+    assert "last resort" in system
+    assert '"needs_review"' in system
+    assert "best-effort" in system
     assert "needs_human" in user
+    assert "needs_review" in user
+    assert system.index("needs_review") < system.index("last resort")
 
 
 def test_r1_parser_and_apply_accept_needs_human_json(tmp_path: Path):
@@ -386,6 +391,66 @@ def test_r4_legitimate_raise_in_except_still_accepted(tmp_path: Path):
     text = (root / "mod.py").read_text(encoding="utf-8")
     assert "acmesdk.NewError" in text
     assert "acmesdk.OldError" not in text
+
+
+def test_prompt_and_parse_needs_review_lands_fixed_needs_review(tmp_path: Path):
+    root = _write_mod(
+        tmp_path,
+        """
+        import acmekit
+
+        def draw(panel, size):
+            return panel.render(size=size)
+        """,
+    )
+    payload = _impact(
+        line=4,
+        expr="panel.render",
+        kind="param_renamed",
+        old="size",
+        new="width",
+    )
+    pack = build_context_pack(root, sites_from_payload(payload)[0])
+    system = propose_messages(pack)[0][1]
+    assert "needs_review" in system
+    assert "needs review" in system
+    assert "last resort" in system
+
+    reason = "mapped size='lg' to width=320 from the nearest candidate signature"
+    reply = json.dumps(
+        {
+            "function_source": (
+                "def draw(panel, size):\n"
+                "    return panel.render(width=320)\n"
+            ),
+            "new_imports": [],
+            "needs_review": reason,
+        }
+    )
+    edit = parse_model_edit(reply)
+    assert edit.needs_review == reason
+    assert "width=320" in edit.function_source
+
+    def cleared(_root: Path, site, patched: str) -> bool:
+        return "width=320" in patched and "size=" not in patched
+
+    client = FakeModelClient(responses=[reply, "best-effort width mapping"])
+    report = apply_sites(
+        sites_from_payload(payload),
+        ApplyConfig(
+            root=root,
+            settings=_settings(max_attempts=1),
+            write=True,
+            client=client,
+            site_cleared=cleared,
+        ),
+    )
+    result = report.results[0]
+    assert result.status == SiteStatus.FIXED_NEEDS_REVIEW, (result.status, result.error, result.why)
+    assert reason in (result.why or result.error)
+    text = (root / "mod.py").read_text(encoding="utf-8")
+    assert "width=320" in text
+    assert result.status != SiteStatus.NEEDS_HUMAN
 
 
 def test_r5_report_shows_needs_human_not_fixed(tmp_path: Path):
