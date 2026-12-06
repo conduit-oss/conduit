@@ -1,8 +1,3 @@
-"""New-SDK usage examples in the propose prompt (docstring Examples/Usage).
-
-Uses only a made-up ``acmesdk`` package under a tmp dir. No real-world SDKs.
-"""
-
 from __future__ import annotations
 
 import json
@@ -24,7 +19,6 @@ from conduit.apply.signatures import (
 
 
 def _acmesdk_wheel(tmp_path: Path) -> Path:
-    """Fake new-SDK tree with an Examples: section on Client.send."""
     root = tmp_path / "wheel"
     pkg = root / "acmesdk"
     pkg.mkdir(parents=True)
@@ -61,7 +55,6 @@ def _acmesdk_wheel(tmp_path: Path) -> Path:
 
 
 def _long_example_wheel(tmp_path: Path) -> Path:
-    """SDK whose Examples: section exceeds the prompt cap."""
     root = tmp_path / "long-wheel"
     pkg = root / "acmesdk"
     pkg.mkdir(parents=True)
@@ -82,13 +75,10 @@ def _long_example_wheel(tmp_path: Path) -> Path:
 
 
 def _fixtures(tmp_path: Path, wheel: Path) -> Path:
-    """index.json pointing acmesdk==2.0.0 at ``wheel`` (a source tree)."""
     fixtures = tmp_path / "fixtures"
     fixtures.mkdir()
-    # Store a relative path under fixtures so _artifact can resolve it.
     target = fixtures / "new"
     target.mkdir()
-    # Copy package into fixtures/new/acmesdk
     import shutil
 
     shutil.copytree(wheel / "acmesdk", target / "acmesdk")
@@ -195,7 +185,6 @@ def test_propose_prompt_includes_usage_example_outside_json(tmp_path: Path):
     system, user = turns[0][1], turns[1][1]
     assert "target_sdk_usage_example" in system
     assert block in user
-    # Outside the pretty-printed JSON object (same pattern as inventory).
     assert '"target_sdk_usage_example"' not in user
     assert "client.send(42, mode=\"safe\")" in user
     assert usage_example_token_estimate(block) >= 1
@@ -244,7 +233,6 @@ def test_apply_wires_usage_example_into_first_propose(tmp_path: Path):
     assert propose_users
     assert "target_sdk_usage_example:" in propose_users[0]
     assert "client.send(42, mode=\"safe\")" in propose_users[0]
-    # Appears once in the first propose user message (compact block, not JSON field).
     assert propose_users[0].count("target_sdk_usage_example:") == 1
 
 

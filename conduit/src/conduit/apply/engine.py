@@ -1462,7 +1462,6 @@ def _apply_one(
     pack.new_usage_example = _new_usage_example(config, site, pack)
     inv_tokens = inventory_token_estimate(pack.sdk_inventory)
     usage_tokens = usage_example_token_estimate(pack.new_usage_example)
-    # Inventory + usage example repeat on every propose; charge their combined size once.
     repeat_tokens = inv_tokens + usage_tokens
     repeat_charged = False
 
@@ -3514,12 +3513,6 @@ def _new_signatures(config: ApplyConfig, site: ImpactSite, symbols: list[str]) -
 
 
 def _new_usage_example(config: ApplyConfig, site: ImpactSite, pack: ContextPack) -> str:
-    """Compact Examples/Usage excerpt from the new wheel for the propose prompt.
-
-    Prefers the site's symbol, then candidate symbols. Empty when the wheel is
-    missing or no docstring example exists. Never invents a recipe. Independent
-    of ``recheck_impact`` — this is prompt evidence only.
-    """
     symbols = [
         site.symbol,
         *[str(item.get("symbol") or "") for item in pack.candidates],
@@ -3535,7 +3528,7 @@ def _new_usage_example(config: ApplyConfig, site: ImpactSite, pack: ContextPack)
         block = format_usage_example_block(examples)
         if block:
             return block
-    except Exception:  # noqa: BLE001 — extra context only; never blocks a fix
+    except Exception:  # noqa: BLE001
         pass
     stub = (site.stub_text or "").strip()
     if not stub or not site.symbol:

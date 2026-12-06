@@ -148,7 +148,7 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "Context pack (JSON):\n"
         f"{json.dumps(user, indent=2)}\n\n"
     )
-    # Compact fragments outside the indented JSON so inventory/examples do not balloon tokens.
+    # Compact one-liner outside the indented JSON so inventory does not balloon tokens.
     if inventory_line:
         body += inventory_line + "\n\n"
     if usage_block:

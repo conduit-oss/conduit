@@ -2,9 +2,6 @@
 
 Only the wheel decides what a callable takes: parameter names, defaults and
 annotations as source text, plus TypedDict parameter types it names.
-
-Also extracts compact usage examples from new-SDK docstrings (Examples:/Usage:)
-for the propose prompt — evidence only, never invented recipes.
 """
 
 from __future__ import annotations
@@ -19,9 +16,7 @@ _MAX_SIGNATURE = 2500
 _MAX_TYPES = 4
 _MAX_TYPE = 500
 _MAX_FIELD = 100
-#: Cap for one new-SDK usage example shown in the propose prompt.
 _MAX_USAGE_EXAMPLE = 800
-#: How many symbol examples to surface (site symbol first, then candidates).
 _MAX_USAGE_SYMBOLS = 2
 _EXAMPLE_HEADER = re.compile(r"^(Examples?|Usage)\s*:\s*$", re.IGNORECASE)
 _SECTION_HEADER = re.compile(r"^[A-Za-z][A-Za-z0-9 _-]*:\s*$")
@@ -58,11 +53,6 @@ def signatures_for(wheel: Path | None, symbols: list[str]) -> dict[str, str]:
 
 
 def usage_examples_for(wheel: Path | None, symbols: list[str]) -> dict[str, str]:
-    """``symbol -> Examples/Usage docstring excerpt`` from the new wheel.
-
-    Empty when the wheel is missing or the callable has no example section.
-    Caps each excerpt and how many symbols are returned.
-    """
     if wheel is None:
         return {}
     modules = _modules(str(wheel))
@@ -79,7 +69,6 @@ def usage_examples_for(wheel: Path | None, symbols: list[str]) -> dict[str, str]
 
 
 def format_usage_example_block(examples: dict[str, str]) -> str:
-    """Compact propose-prompt fragment; empty when there is nothing to show."""
     parts = [f"{symbol}:\n{text}" for symbol, text in examples.items() if text]
     if not parts:
         return ""
@@ -87,7 +76,6 @@ def format_usage_example_block(examples: dict[str, str]) -> str:
 
 
 def usage_example_token_estimate(examples: dict[str, str] | str) -> int:
-    """Rough token cost of the usage-example block (charged at most once per site)."""
     if isinstance(examples, str):
         block = examples
     else:
@@ -106,12 +94,10 @@ def _usage_example_text(modules: dict[str, ast.Module], symbol: str) -> str:
 
 
 def _callable_node(modules: dict[str, ast.Module], symbol: str) -> ast.AST | None:
-    """Function/method (or class ``__init__`` / class) AST node for ``symbol``."""
     parts = symbol.split(".")
     resolved = _resolve_callable(modules, symbol)
     if resolved is not None:
         return resolved
-    # Class constructors: ``pkg.Client`` → class docstring / ``__init__``.
     if parts and parts[-1][:1].isupper():
         klass = _find_class(modules, parts[-1], ".".join(parts[:-1]) if len(parts) > 1 else "")
         if klass is not None:
@@ -142,7 +128,6 @@ def _callable_node(modules: dict[str, ast.Module], symbol: str) -> ast.AST | Non
 
 
 def _example_from_docstring(doc: str, *, max_chars: int) -> str:
-    """Pull the Examples:/Example:/Usage: section from a docstring, capped."""
     if not doc or not doc.strip():
         return ""
     lines = doc.expandtabs().splitlines()
@@ -159,14 +144,12 @@ def _example_from_docstring(doc: str, *, max_chars: int) -> str:
         if stripped and _SECTION_HEADER.match(stripped) and not _EXAMPLE_HEADER.match(stripped):
             break
         body.append(line)
-    # Drop leading/trailing blank lines; keep internal indentation.
     while body and not body[0].strip():
         body.pop(0)
     while body and not body[-1].strip():
         body.pop()
     if not body:
         return ""
-    # Dedent relative to the least-indented non-empty line.
     indents = [len(line) - len(line.lstrip(" ")) for line in body if line.strip()]
     pad = min(indents) if indents else 0
     text = "\n".join(line[pad:] if len(line) >= pad else line for line in body).strip()
