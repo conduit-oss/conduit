@@ -3524,8 +3524,6 @@ def _new_usage_example(config: ApplyConfig, site: ImpactSite, pack: ContextPack)
         site.symbol,
         *[str(item.get("symbol") or "") for item in pack.candidates],
     ]
-    if not any(symbols):
-        return ""
     try:
         wheel = new_release_wheel(
             site.dependency,
@@ -3534,9 +3532,15 @@ def _new_usage_example(config: ApplyConfig, site: ImpactSite, pack: ContextPack)
             allow_network=config.allow_network,
         )
         examples = usage_examples_for(wheel, [symbol for symbol in symbols if symbol])
-        return format_usage_example_block(examples)
+        block = format_usage_example_block(examples)
+        if block:
+            return block
     except Exception:  # noqa: BLE001 — extra context only; never blocks a fix
+        pass
+    stub = (site.stub_text or "").strip()
+    if not stub or not site.symbol:
         return ""
+    return format_usage_example_block({site.symbol: stub})
 
 
 _MAX_REQUIRES = 2

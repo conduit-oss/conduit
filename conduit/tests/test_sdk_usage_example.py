@@ -9,9 +9,11 @@ import json
 import textwrap
 from pathlib import Path
 
+from test_apply import _EXERCISE, _settings
+
+from conduit.apply.client import FakeModelClient
 from conduit.apply.engine import ApplyConfig, _new_usage_example, apply_sites
 from conduit.apply.impact_input import sites_from_payload
-from conduit.apply.client import FakeModelClient
 from conduit.apply.models import ContextPack, ImpactSite
 from conduit.apply.prompts import propose_messages
 from conduit.apply.signatures import (
@@ -19,8 +21,6 @@ from conduit.apply.signatures import (
     usage_example_token_estimate,
     usage_examples_for,
 )
-
-from test_apply import _EXERCISE, _settings
 
 
 def _acmesdk_wheel(tmp_path: Path) -> Path:

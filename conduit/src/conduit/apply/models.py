@@ -43,6 +43,7 @@ class ImpactSite:
     candidates: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     #: Container→typed return guidance for removed callables (see impact).
     return_shape: dict[str, Any] = field(default_factory=dict)
+    stub_text: str = ""
     via_wrapper: bool = False
 
     @property
