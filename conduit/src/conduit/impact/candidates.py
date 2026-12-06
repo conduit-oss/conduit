@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 # Caps keep the context pack small for the model.
 MAX_CANDIDATES = 8
-MAX_SIGNATURE_CHARS = 160
+MAX_SIGNATURE_CHARS = 400
 
 _TOKEN_SPLIT = re.compile(r"[._]+")
 _CAMEL = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|$)|[a-z]+\d*|\d+")
@@ -177,15 +177,77 @@ def format_symbol_signature(sym: Symbol, *, display: str | None = None) -> str:
     Coroutine functions (``async def``) are prefixed with ``async `` so apply
     prompts and post-checks can require ``await`` at call sites.
     """
-    params = list(sym.params)
-    if sym.kwonly:
-        params.append("*")
-        params.extend(sym.kwonly)
+    args = (sym.args_text or "").strip()
+    if not args:
+        params = list(sym.params)
+        if sym.kwonly:
+            params.append("*")
+            params.extend(sym.kwonly)
+        args = ", ".join(params)
     name = display or sym.qualname
-    rendered = f"{name}({', '.join(params)})"
+    rendered = f"{name}({args})"
     if sym.is_async:
         return f"async {rendered}"
     return rendered
+
+
+def truncate_signature(signature: str, limit: int = MAX_SIGNATURE_CHARS) -> str:
+    if len(signature) <= limit:
+        return signature
+    open_paren = signature.rfind("(")
+    if open_paren < 0 or not signature.endswith(")"):
+        cut = max(0, limit - 3)
+        return signature[:cut] + "..."
+    prefix = signature[: open_paren + 1]
+    inner = signature[open_paren + 1 : -1]
+    parts = _split_top_level(inner)
+    kept: list[str] = []
+    for part in parts:
+        body = ", ".join(kept + [part])
+        trial = f"{prefix}{body})"
+        if len(trial) > limit:
+            break
+        kept.append(part)
+    if not kept:
+        budget = max(0, limit - len(prefix) - 4)
+        return f"{prefix}{inner[:budget]}...)"
+    body = ", ".join(kept)
+    with_ellipsis = f"{prefix}{body}, ...)"
+    if len(with_ellipsis) <= limit:
+        return with_ellipsis
+    while kept:
+        kept.pop()
+        if not kept:
+            break
+        body = ", ".join(kept)
+        with_ellipsis = f"{prefix}{body}, ...)"
+        if len(with_ellipsis) <= limit:
+            return with_ellipsis
+    return f"{prefix}...)"
+
+
+def _split_top_level(inner: str) -> list[str]:
+    if not inner.strip():
+        return []
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for char in inner:
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth = max(0, depth - 1)
+        if char == "," and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+            continue
+        buf.append(char)
+    part = "".join(buf).strip()
+    if part:
+        parts.append(part)
+    return parts
 
 
 def symbol_param_names(sym: Symbol) -> tuple[str, ...]:
@@ -316,7 +378,7 @@ def pick_candidates(
         out.append(
             {
                 "symbol": name,
-                "signature": signature[:MAX_SIGNATURE_CHARS],
+                "signature": truncate_signature(signature),
                 "async": _signature_is_async(signature),
             }
         )
@@ -354,7 +416,7 @@ def stub_hint_candidates(
     ranked.sort(key=lambda item: item[0])
     out: list[dict[str, str]] = []
     for _score, symbol, signature in ranked[: max(0, limit)]:
-        out.append({"symbol": symbol, "signature": signature[:MAX_SIGNATURE_CHARS]})
+        out.append({"symbol": symbol, "signature": truncate_signature(signature)})
     return out
 
 
@@ -407,19 +469,19 @@ def _params_from_signature(signature: str) -> set[str]:
     signature = signature.strip()
     if signature.startswith("async "):
         signature = signature[6:].lstrip()
-    if "(" not in signature or not signature.endswith(")"):
+    open_paren = signature.rfind("(")
+    if open_paren < 0 or not signature.endswith(")"):
         return set()
-    inner = signature[signature.index("(") + 1 : -1].strip()
+    inner = signature[open_paren + 1 : -1].strip()
     if not inner:
         return set()
     names: set[str] = set()
-    for part in inner.split(","):
-        part = part.strip()
-        if not part or part == "*":
+    for part in _split_top_level(inner):
+        if part in {"*", "/", "..."}:
             continue
-        name = part.lstrip("*").split("=", 1)[0].strip()
-        if name and name not in _SKIP_PARAMS:
-            names.add(name)
+        token = part.lstrip("*").split("=", 1)[0].split(":", 1)[0].strip()
+        if token and token not in _SKIP_PARAMS:
+            names.add(token)
     return names
 
 
@@ -467,7 +529,7 @@ def pick_leaf_candidates(
         if name in seen:
             continue
         seen.add(name)
-        signature = pool[name][:MAX_SIGNATURE_CHARS]
+        signature = truncate_signature(pool[name])
         out.append(
             {
                 "symbol": name,
