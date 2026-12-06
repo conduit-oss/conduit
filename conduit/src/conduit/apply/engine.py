@@ -50,6 +50,7 @@ from conduit.apply.prompts import propose_messages, summarize_messages
 from conduit.apply.unused import drop_unused_imports
 from conduit.apply.splice import (
     ModelEdit,
+    NeedsHumanEdit,
     PatchError,
     dedupe_added_imports,
     parse_model_edit,
@@ -523,6 +524,9 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             if kw:
                 shown = ", ".join(repr(name) for name in kw)
                 review = f"{review}, {shown}" if review else f"drops {shown}"
+            model_review = (accepted[key].get("needs_review") or "").strip()
+            if model_review:
+                review = f"{review} {model_review}".strip() if review else model_review
             if review and why and why not in review:
                 review = f"{review} {why}"
             if review:
@@ -1371,7 +1375,12 @@ def _clamp_import_site_edit(pack: ContextPack, edit: ModelEdit, config: ApplyCon
     if whole_file:
         # Whole-file answer: do not also rewrite calls via line_edits.
         kept_edits = ()
-    return ModelEdit(function_source=clamped, new_imports=edit.new_imports, line_edits=kept_edits)
+    return ModelEdit(
+        function_source=clamped,
+        new_imports=edit.new_imports,
+        line_edits=kept_edits,
+        needs_review=edit.needs_review,
+    )
 
 
 def _has_non_import_stmts(function_source: str) -> bool:
@@ -1485,6 +1494,7 @@ def _apply_one(
             report.tokens_used += used
             edit = resolve_line_edits(pack, parse_model_edit(edit_text))
             edit = _clamp_import_site_edit(pack, edit, config)
+            _reject_raise_stub_or_shrink(pack, edit)
             patched, diff, span = splice_edit_with_span(pack, edit)
             cleaned, span = drop_unused_imports(pack.full_source, patched, span, site.path, config.root)
             if cleaned != patched:
@@ -1546,9 +1556,13 @@ def _apply_one(
                 unproven = _uncovered_why(record, site.path, pack.full_source, block, why)
                 if unproven:
                     status, why = SiteStatus.FIXED_NOT_COVERED, unproven
+            review_reason = (edit.needs_review or "").strip()
+            if review_reason and config.routes is None:
+                status = SiteStatus.FIXED_NEEDS_REVIEW
+                why = f"{review_reason} {why}".strip() if why.strip() else review_reason
             if config.write:
                 _write_file(config.root, site.path, patched)
-            sink.update(edit=edit, block=block)
+            sink.update(edit=edit, block=block, needs_review=review_reason)
             sink["tokens"] = site_tokens
             sink["flows"] = flows
             return SiteResult(
@@ -1560,6 +1574,17 @@ def _apply_one(
                 context=pack,
                 dropped=list(drops.get("names") or []),
                 dropped_note=drops.get("note") or "",
+            )
+        except NeedsHumanEdit as exc:
+            sink["tokens"] = site_tokens
+            return SiteResult(
+                site=site,
+                status=SiteStatus.NEEDS_HUMAN,
+                why="",
+                diff="",
+                attempts=attempts,
+                error=exc.reason,
+                context=pack,
             )
         except RecheckError as exc:
             last_error = str(exc)
@@ -3209,6 +3234,131 @@ def _sdk_inventory(site: ImpactSite, pack: ContextPack) -> tuple[list[str], list
         return allowlist, inventory
     except Exception:  # noqa: BLE001 — empty lists keep prior behaviour
         return [], []
+
+
+_HANDOFF_RAISE = re.compile(
+    r"(?i)("
+    r"\bhuman\b|"
+    r"\bintervention\b|"
+    r"\bmanual\s+(?:review|migration)\b|"
+    r"\bneeds?\s+(?:a\s+)?(?:human|review)\b|"
+    r"\breview\s+required\b|"
+    r"not\s+implemented\s+because|"
+    r"\bno\s+(?:\w+\s+){0,4}replacement\b"
+    r")"
+)
+
+
+def _skip_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(getattr(body[0], "value", None), ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        return body[1:]
+    return body
+
+
+def _parse_rewrite(source: str) -> ast.AST | None:
+    text = textwrap.dedent((source or "").strip("\n")) + "\n"
+    if not text.strip():
+        return None
+    try:
+        return ast.parse(text)
+    except SyntaxError:
+        return None
+
+
+def _rewrite_root(tree: ast.AST, *, function_name: str) -> ast.AST:
+    if not function_name or not isinstance(tree, ast.Module):
+        return tree
+    defs = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    if len(defs) == 1:
+        return defs[0]
+    return tree
+
+
+def _rewrite_body_stmts(source: str, *, function_name: str) -> list[ast.stmt]:
+    tree = _parse_rewrite(source)
+    if tree is None or not isinstance(tree, ast.Module):
+        return []
+    if function_name:
+        defs = [
+            node
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        if len(defs) != 1:
+            return _skip_docstring(list(tree.body))
+        return _skip_docstring(list(defs[0].body))
+    body = list(tree.body)
+    if len(body) == 1 and isinstance(
+        body[0], (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)
+    ):
+        compound = body[0]
+        if isinstance(compound, ast.Try):
+            return _skip_docstring(list(compound.body))
+        return _skip_docstring(list(compound.body))
+    return _skip_docstring(body)
+
+
+def _raises_in(source: str, *, function_name: str) -> list[ast.Raise]:
+    tree = _parse_rewrite(source)
+    if tree is None:
+        return []
+    root = _rewrite_root(tree, function_name=function_name)
+    return [node for node in ast.walk(root) if isinstance(node, ast.Raise)]
+
+
+def _raise_message(node: ast.Raise) -> str:
+    exc = node.exc
+    if exc is None:
+        return ""
+    if isinstance(exc, ast.Call) and exc.args:
+        arg = exc.args[0]
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            return arg.value
+    if isinstance(exc, ast.Constant) and isinstance(exc.value, str):
+        return exc.value
+    return ""
+
+
+def _raise_type_name(node: ast.Raise) -> str:
+    exc = node.exc
+    if exc is None:
+        return ""
+    target = exc.func if isinstance(exc, ast.Call) else exc
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    return ""
+
+
+def _reject_raise_stub_or_shrink(pack: ContextPack, edit: ModelEdit) -> None:
+    old_stmts = _rewrite_body_stmts(pack.function_source, function_name=pack.function_name)
+    new_stmts = _rewrite_body_stmts(edit.function_source, function_name=pack.function_name)
+    old_raises = _raises_in(pack.function_source, function_name=pack.function_name)
+    new_raises = _raises_in(edit.function_source, function_name=pack.function_name)
+    old_had_nie = any(_raise_type_name(node) == "NotImplementedError" for node in old_raises)
+    for node in new_raises:
+        message = _raise_message(node)
+        if _HANDOFF_RAISE.search(message):
+            raise NeedsHumanEdit(message or "rewrite raises a human-handoff stub")
+        if _raise_type_name(node) == "NotImplementedError" and not old_had_nie:
+            raise NeedsHumanEdit(message or "rewrite introduces NotImplementedError")
+    if not pack.function_name and new_raises and not old_raises:
+        reason = _raise_message(new_raises[0]) or "module-level raise stub"
+        raise NeedsHumanEdit(reason)
+    if len(old_stmts) >= 5 and len(new_stmts) <= 1:
+        raise NeedsHumanEdit(
+            "rewrite drops most of the original block; needs a human instead of a stub"
+        )
 
 
 def _reject_leftover_removed_symbol(
