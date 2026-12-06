@@ -7,6 +7,7 @@ from pathlib import Path
 
 from conduit.apply.dictkeys import key_hints
 from conduit.apply.models import ContextPack, ImpactSite
+from conduit.ast_names import is_record_class
 
 
 class ContextError(ValueError):
@@ -143,7 +144,7 @@ def class_body_field_span(
     except SyntaxError:
         return None
     for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef) or not _is_record_class(node):
+        if not isinstance(node, ast.ClassDef) or not is_record_class(node):
             continue
         for stmt in node.body:
             if not isinstance(stmt, (ast.AnnAssign, ast.Assign)):
@@ -157,26 +158,6 @@ def class_body_field_span(
                 continue
             return start, end, name, node.name
     return None
-
-
-def _is_record_class(node: ast.ClassDef) -> bool:
-    for base in node.bases:
-        if _simple_name(base) in {"NamedTuple", "TypedDict"}:
-            return True
-    for decorator in node.decorator_list:
-        if _simple_name(decorator) == "dataclass":
-            return True
-    return False
-
-
-def _simple_name(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    if isinstance(node, ast.Call):
-        return _simple_name(node.func)
-    return ""
 
 
 def _assigned_name(stmt: ast.stmt) -> str:
