@@ -22,6 +22,7 @@ import re
 from collections.abc import Iterable
 from pathlib import Path
 
+from conduit.apply.io import read_source
 from conduit.impact.candidates import symbol_tokens
 
 #: Hard cap for names shown in the propose prompt.
@@ -284,7 +285,7 @@ def _package_sources(
     elif spec.origin and spec.origin not in {"built-in", "frozen"}:
         origin = Path(spec.origin)
         if origin.is_file():
-            return {top: _read(origin)}
+            return {top: read_source(origin, errors="replace")}
     if not roots:
         return {}
     out: dict[str, str] = {}
@@ -293,7 +294,7 @@ def _package_sources(
             continue
         init = root / "__init__.py"
         if init.is_file():
-            out[top] = _read(init)
+            out[top] = read_source(init, errors="replace")
         for path in sorted(root.rglob("*.py")):
             rel = path.relative_to(root)
             if rel.name == "__init__.py":
@@ -304,15 +305,8 @@ def _package_sources(
             if any(part.startswith("_") for part in parts):
                 continue
             dotted = ".".join([top, *parts]) if parts else top
-            out.setdefault(dotted, _read(path))
+            out.setdefault(dotted, read_source(path, errors="replace"))
     return out
-
-
-def _read(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
 
 
 def _public_names(top: str, sources: dict[str, str]) -> set[str]:
