@@ -424,9 +424,11 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 failure = ""
                 break
             for key in blamed:
-                sink = accepted.pop(key)
+                sink = accepted.pop(key, None)
+                if sink is None:
+                    continue
                 site = sink["site"]
-                _rebuild(scratch, originals, accepted, texts_of, site.path)
+                _rebuild_and_note(scratch, originals, accepted, texts_of, site.path, report, slots)
                 moved = _relocate(scratch, site, texts_of[key])
                 note = trim_test_feedback(output)
                 retry_sink: dict[str, Any] = {"site": site}
@@ -443,7 +445,7 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                     accepted[key] = retry_sink
                     report.results[slots[key]] = result
                 else:
-                    _rebuild(scratch, originals, accepted, texts_of, site.path)
+                    _rebuild_and_note(scratch, originals, accepted, texts_of, site.path, report, slots)
                     report.results[slots[key]] = _reverted(result or report.results[slots[key]], site, note)
             _retry_routed(work, client, report, originals, texts_of, slots)
         if not report.timed_out:
@@ -827,7 +829,7 @@ def _drop_sites(
         sink = accepted.pop(key, None)
         if sink is None:
             continue
-        _rebuild(scratch, originals, accepted, texts, sink["site"].path)
+        _rebuild_and_note(scratch, originals, accepted, texts, sink["site"].path, report, slots)
         if sink.get("hold"):
             message = sink["hold"]
             previous = report.results[slots[key]]
@@ -875,7 +877,7 @@ def _separate_failures(
     def rebuild_all() -> None:
         for path in {sink["site"].path for sink in accepted.values()} | set(originals):
             if path in originals:
-                _rebuild(scratch, originals, accepted, texts, path)
+                _rebuild_and_note(scratch, originals, accepted, texts, path, report, slots)
 
     def with_keys(keep: list[int]) -> tuple[bool, str, list[str]] | None:
         """Tests with only ``keep`` applied. The accepted set is restored after.
@@ -904,7 +906,7 @@ def _separate_failures(
             accepted.clear()
             accepted.update(saved)
             for path in paths:
-                _rebuild(scratch, originals, accepted, texts, path)
+                _rebuild_and_note(scratch, originals, accepted, texts, path, report, slots)
 
     if config.baseline is not None and config.baseline.usable and budget():
         current = tuple(report.new_failures or [])
@@ -1024,8 +1026,43 @@ def _uncovered_why(record: LineRecord | None, path: str, original: str, block: s
     return f"{reason} The change: {why}" if why else reason
 
 
-def _rebuild(scratch: Path, originals: dict[str, str], accepted: dict[int, dict[str, Any]], texts: dict[int, str], path: str) -> None:
+_REBUILD_DROP = "could not re-apply rewrite after another site in this file changed"
+
+
+def _record_rebuild_drops(report: ApplyReport, slots: dict[int, int], keys: list[int]) -> None:
+    for key in keys:
+        index = slots.get(key)
+        if index is None:
+            continue
+        previous = report.results[index]
+        report.results[index] = SiteResult(
+            site=previous.site,
+            status=SiteStatus.NEEDS_HUMAN,
+            diff=previous.diff,
+            attempts=previous.attempts,
+            error=_REBUILD_DROP,
+            why=_REBUILD_DROP,
+            context=previous.context,
+        )
+
+
+def _rebuild_and_note(
+    scratch: Path,
+    originals: dict[str, str],
+    accepted: dict[int, dict[str, Any]],
+    texts: dict[int, str],
+    path: str,
+    report: ApplyReport,
+    slots: dict[int, int],
+) -> list[int]:
+    dropped = _rebuild(scratch, originals, accepted, texts, path)
+    _record_rebuild_drops(report, slots, dropped)
+    return dropped
+
+
+def _rebuild(scratch: Path, originals: dict[str, str], accepted: dict[int, dict[str, Any]], texts: dict[int, str], path: str) -> list[int]:
     """The file as its original plus every accepted edit, re-spliced in order."""
+    dropped: list[int] = []
     _write_file(scratch, path, originals[path])
     for key, sink in list(accepted.items()):
         site = sink["site"]
@@ -1040,9 +1077,11 @@ def _rebuild(scratch: Path, originals: dict[str, str], accepted: dict[int, dict[
             patched, span = drop_unused_imports(pack.full_source, patched, span, path, scratch)
             patched, _span = dedupe_added_imports(pack.full_source, patched, span)
         except (PatchError, ContextError):
-            accepted.pop(key)
+            accepted.pop(key, None)
+            dropped.append(key)
             continue
         _write_file(scratch, path, patched)
+    return dropped
 
 
 def _blame(output: str, scratch: Path, accepted: dict[int, dict[str, Any]]) -> list[int]:
@@ -2095,7 +2134,7 @@ def _retry_routed(
             continue
         accepted.pop(key)
         site = sink["site"]
-        _rebuild(config.root, originals, accepted, texts, site.path)
+        _rebuild_and_note(config.root, originals, accepted, texts, site.path, report, slots)
         moved = _relocate(config.root, site, texts.get(key, ""))
         note = _breaks_message(findings)
         block = sink.get("block") or ""
@@ -2124,7 +2163,7 @@ def _retry_routed(
             accepted[key] = retry_sink
             report.results[slots[key]] = result
             continue
-        _rebuild(config.root, originals, accepted, texts, site.path)
+        _rebuild_and_note(config.root, originals, accepted, texts, site.path, report, slots)
         previous = result or report.results[slots[key]]
         error = previous.error if previous.error else note
         report.results[slots[key]] = SiteResult(
@@ -2227,7 +2266,7 @@ def _drop_traced_reads(
         if not lingering:
             continue
         routes.accepted.pop(key)
-        _rebuild(config.root, originals, routes.accepted, texts, sink["site"].path)
+        _rebuild_and_note(config.root, originals, routes.accepted, texts, sink["site"].path, report, slots)
         previous = report.results[slots[key]]
         report.results[slots[key]] = SiteResult(
             site=sink["site"],
@@ -2288,7 +2327,7 @@ def _final_recheck(
                     site=site, status=SiteStatus.NEEDS_HUMAN, diff=previous.diff, attempts=previous.attempts,
                     error=message, why=message, context=previous.context,
                 )
-                _rebuild(scratch, originals, accepted, texts, site.path)
+                _rebuild_and_note(scratch, originals, accepted, texts, site.path, report, slots)
                 dropped = changed = True
                 continue
             body = _read(scratch / site.path)
@@ -2332,7 +2371,7 @@ def _final_recheck(
                 # has; the rewrite stays in the diff, but it is not verified.
                 sink["hold"] = message
                 accepted[key] = sink
-                _rebuild(scratch, originals, accepted, texts, site.path)
+                _rebuild_and_note(scratch, originals, accepted, texts, site.path, report, slots)
                 changed = True
                 continue
             depends = _unresolved_dependencies(scratch, report, texts, slots, accepted, findings)
@@ -2347,7 +2386,7 @@ def _final_recheck(
                 why=message,
                 context=previous.context,
             )
-            _rebuild(scratch, originals, accepted, texts, site.path)
+            _rebuild_and_note(scratch, originals, accepted, texts, site.path, report, slots)
             dropped = changed = True
     return dropped
 
@@ -2616,7 +2655,7 @@ def _retry_final(
         return False
     routes.retried.add(key)
     accepted = routes.accepted
-    _rebuild(work.root, originals, accepted, texts, site.path)
+    _rebuild_and_note(work.root, originals, accepted, texts, site.path, report, slots)
     moved = _relocate(work.root, site, texts.get(key, ""))
     if moved is None or sink.get("tokens", 0) >= work.settings.max_tokens_per_site:
         return False
@@ -2630,7 +2669,7 @@ def _retry_final(
         used=max(0, work.settings.max_attempts - 1), sink=retry_sink, resolved=findings,
     )
     if result.status != SiteStatus.FIXED_UNVERIFIED:
-        _rebuild(work.root, originals, accepted, texts, site.path)
+        _rebuild_and_note(work.root, originals, accepted, texts, site.path, report, slots)
         return False
     accepted[key] = retry_sink
     report.results[slots[key]] = result
