@@ -24,6 +24,12 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "constants for the target SDK; do not invent import paths or names.\n"
         "- Respond with a JSON object only:\n"
         '  {"function_source": "<full def ...>", "new_imports": ["import ...", ...]}\n'
+        "- If this site cannot be fixed from the given evidence (no usable replacement,\n"
+        "  required arguments whose values are unknown, or a change that needs judgment),\n"
+        "  respond with only:\n"
+        '  {"needs_human": "<one-sentence reason>"}\n'
+        "- Do not replace the body with raise NotImplementedError or any other raise stub;\n"
+        "  use needs_human instead so the original code is left untouched.\n"
         "- function_source must be the complete function definition (def/async def),\n"
         "  not a unified diff and not the whole file.\n"
         "- If function_name is empty, the flagged line is a module-level statement:\n"
@@ -142,7 +148,10 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
     # Compact one-liner outside the indented JSON so inventory does not balloon tokens.
     if inventory_line:
         body += inventory_line + "\n\n"
-    body += "Return JSON with function_source and new_imports that fixes the flagged call site."
+    body += (
+        "Return JSON with function_source and new_imports that fixes the flagged call site, "
+        'or {"needs_human": "<reason>"} when a human must finish it.'
+    )
     if feedback:
         body += f"\n\nPrevious attempt failed:\n{feedback}\nRetry with a corrected rewrite."
     return [("system", system), ("user", body)]
