@@ -3224,7 +3224,17 @@ def _sdk_inventory(site: ImpactSite, pack: ContextPack) -> tuple[list[str], list
         return [], []
 
 
-_REFUSAL_RAISE = re.compile(r"\b(human|intervention|review)\b", re.IGNORECASE)
+_HANDOFF_RAISE = re.compile(
+    r"(?i)("
+    r"\bhuman\b|"
+    r"\bintervention\b|"
+    r"\bmanual\s+(?:review|migration)\b|"
+    r"\bneeds?\s+(?:a\s+)?(?:human|review)\b|"
+    r"\breview\s+required\b|"
+    r"not\s+implemented\s+because|"
+    r"\bno\s+(?:\w+\s+){0,4}replacement\b"
+    r")"
+)
 
 
 def _skip_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
@@ -3238,13 +3248,32 @@ def _skip_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
     return body
 
 
-def _rewrite_body_stmts(source: str, *, function_name: str) -> list[ast.stmt]:
+def _parse_rewrite(source: str) -> ast.AST | None:
     text = textwrap.dedent((source or "").strip("\n")) + "\n"
     if not text.strip():
-        return []
+        return None
     try:
-        tree = ast.parse(text)
+        return ast.parse(text)
     except SyntaxError:
+        return None
+
+
+def _rewrite_root(tree: ast.AST, *, function_name: str) -> ast.AST:
+    if not function_name or not isinstance(tree, ast.Module):
+        return tree
+    defs = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    if len(defs) == 1:
+        return defs[0]
+    return tree
+
+
+def _rewrite_body_stmts(source: str, *, function_name: str) -> list[ast.stmt]:
+    tree = _parse_rewrite(source)
+    if tree is None or not isinstance(tree, ast.Module):
         return []
     if function_name:
         defs = [
@@ -3264,6 +3293,14 @@ def _rewrite_body_stmts(source: str, *, function_name: str) -> list[ast.stmt]:
             return _skip_docstring(list(compound.body))
         return _skip_docstring(list(compound.body))
     return _skip_docstring(body)
+
+
+def _raises_in(source: str, *, function_name: str) -> list[ast.Raise]:
+    tree = _parse_rewrite(source)
+    if tree is None:
+        return []
+    root = _rewrite_root(tree, function_name=function_name)
+    return [node for node in ast.walk(root) if isinstance(node, ast.Raise)]
 
 
 def _raise_message(node: ast.Raise) -> str:
@@ -3291,23 +3328,20 @@ def _raise_type_name(node: ast.Raise) -> str:
     return ""
 
 
-def _is_refusal_raise(stmts: list[ast.stmt]) -> bool:
-    if len(stmts) != 1 or not isinstance(stmts[0], ast.Raise):
-        return False
-    node = stmts[0]
-    if _raise_type_name(node) == "NotImplementedError":
-        return True
-    return bool(_REFUSAL_RAISE.search(_raise_message(node)))
-
-
 def _reject_raise_stub_or_shrink(pack: ContextPack, edit: ModelEdit) -> None:
     old_stmts = _rewrite_body_stmts(pack.function_source, function_name=pack.function_name)
     new_stmts = _rewrite_body_stmts(edit.function_source, function_name=pack.function_name)
-    if _is_refusal_raise(new_stmts):
-        reason = _raise_message(new_stmts[0]) or "rewrite is only a raise stub"
-        raise NeedsHumanEdit(reason)
-    if not pack.function_name and len(new_stmts) == 1 and isinstance(new_stmts[0], ast.Raise):
-        reason = _raise_message(new_stmts[0]) or "module-level raise stub"
+    old_raises = _raises_in(pack.function_source, function_name=pack.function_name)
+    new_raises = _raises_in(edit.function_source, function_name=pack.function_name)
+    old_had_nie = any(_raise_type_name(node) == "NotImplementedError" for node in old_raises)
+    for node in new_raises:
+        message = _raise_message(node)
+        if _HANDOFF_RAISE.search(message):
+            raise NeedsHumanEdit(message or "rewrite raises a human-handoff stub")
+        if _raise_type_name(node) == "NotImplementedError" and not old_had_nie:
+            raise NeedsHumanEdit(message or "rewrite introduces NotImplementedError")
+    if not pack.function_name and new_raises and not old_raises:
+        reason = _raise_message(new_raises[0]) or "module-level raise stub"
         raise NeedsHumanEdit(reason)
     if len(old_stmts) >= 5 and len(new_stmts) <= 1:
         raise NeedsHumanEdit(
