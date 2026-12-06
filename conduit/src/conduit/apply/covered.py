@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
 
+from conduit.apply.io import read_source
+
 _RECORDER = r'''
 import json as _json, os as _os, sys as _sys, threading as _threading, atexit as _atexit
 
@@ -120,7 +122,7 @@ class LineRecord:
 def recording(cwd: Path, rels: list[str], env: dict[str, str]) -> Iterator[LineRecord]:
     """Set ``env`` up to record lines of ``rels`` (under ``cwd``) while the block
     runs the command; the record is filled when the block ends."""
-    record = LineRecord(texts={rel: _read(cwd / rel) for rel in rels})
+    record = LineRecord(texts={rel: read_source(cwd / rel) for rel in rels})
     with tempfile.TemporaryDirectory(prefix="conduit-lines-") as tmp:
         home, out = Path(tmp) / "site", Path(tmp) / "out"
         home.mkdir()
@@ -331,8 +333,3 @@ def _is_code(lines: list[str], number: int) -> bool:
     return bool(text) and not text.startswith("#")
 
 
-def _read(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
