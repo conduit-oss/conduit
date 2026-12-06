@@ -57,7 +57,15 @@ from conduit.apply.splice import (
     splice_edit_with_span,
     unified_diff_for,
 )
-from conduit.apply.signatures import _modules, literal_value, new_release_wheel, signatures_for
+from conduit.apply.signatures import (
+    _modules,
+    format_usage_example_block,
+    literal_value,
+    new_release_wheel,
+    signatures_for,
+    usage_example_token_estimate,
+    usage_examples_for,
+)
 from conduit.apply.testmap import (
     LineHitMap,
     changed_line_numbers,
@@ -1451,8 +1459,12 @@ def _apply_one(
     pack.removed_name_uses = _with_received_types(config, site, pack.removed_name_uses)
     pack.producer_rewrites = _producer_rewrites(config, pack)
     pack.sdk_allowlist, pack.sdk_inventory = _sdk_inventory(site, pack)
+    pack.new_usage_example = _new_usage_example(config, site, pack)
     inv_tokens = inventory_token_estimate(pack.sdk_inventory)
-    inventory_charged = False
+    usage_tokens = usage_example_token_estimate(pack.new_usage_example)
+    # Inventory + usage example repeat on every propose; charge their combined size once.
+    repeat_tokens = inv_tokens + usage_tokens
+    repeat_charged = False
 
     last_error = ""
     last_diff = ""
@@ -1475,12 +1487,11 @@ def _apply_one(
                 feedback=feedback,
                 max_tokens=min(2048, remaining),
             )
-            # Inventory text repeats on every propose; charge it once against the site budget.
             charge = used
-            if inv_tokens and inventory_charged:
-                charge = max(1, used - inv_tokens)
-            elif inv_tokens:
-                inventory_charged = True
+            if repeat_tokens and repeat_charged:
+                charge = max(1, used - repeat_tokens)
+            elif repeat_tokens:
+                repeat_charged = True
             site_tokens += charge
             report.tokens_used += used
             edit = resolve_line_edits(pack, parse_model_edit(edit_text))
@@ -3500,6 +3511,36 @@ def _new_signatures(config: ApplyConfig, site: ImpactSite, symbols: list[str]) -
         return signatures_for(wheel, [symbol for symbol in symbols if symbol])
     except Exception:  # noqa: BLE001 — extra context only; never blocks a fix
         return {}
+
+
+def _new_usage_example(config: ApplyConfig, site: ImpactSite, pack: ContextPack) -> str:
+    """Compact Examples/Usage excerpt from the new wheel for the propose prompt.
+
+    Prefers the site's symbol, then candidate symbols. Empty when the wheel is
+    missing or no docstring example exists. Never invents a recipe. Independent
+    of ``recheck_impact`` — this is prompt evidence only.
+    """
+    symbols = [
+        site.symbol,
+        *[str(item.get("symbol") or "") for item in pack.candidates],
+    ]
+    try:
+        wheel = new_release_wheel(
+            site.dependency,
+            site.to_version,
+            fixtures=config.fixtures,
+            allow_network=config.allow_network,
+        )
+        examples = usage_examples_for(wheel, [symbol for symbol in symbols if symbol])
+        block = format_usage_example_block(examples)
+        if block:
+            return block
+    except Exception:  # noqa: BLE001 — extra context only; never blocks a fix
+        pass
+    stub = (site.stub_text or "").strip()
+    if not stub or not site.symbol:
+        return ""
+    return format_usage_example_block({site.symbol: stub})
 
 
 _MAX_REQUIRES = 2
