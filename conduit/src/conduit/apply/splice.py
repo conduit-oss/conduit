@@ -16,6 +16,12 @@ class PatchError(ValueError):
     pass
 
 
+class NeedsHumanEdit(ValueError):
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
 @dataclass(frozen=True)
 class ModelEdit:
     function_source: str
@@ -40,6 +46,11 @@ def parse_model_edit(text: str) -> ModelEdit:
         data = json.loads(candidate)
     except json.JSONDecodeError:
         data = None
+    if isinstance(data, dict) and "needs_human" in data and "function_source" not in data:
+        reason = data.get("needs_human")
+        if not isinstance(reason, str) or not reason.strip():
+            raise PatchError("needs_human must be a non-empty string")
+        raise NeedsHumanEdit(reason.strip())
     if isinstance(data, dict) and "function_source" in data:
         imports = data.get("new_imports") or []
         if isinstance(imports, str):
