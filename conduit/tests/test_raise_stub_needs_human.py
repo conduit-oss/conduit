@@ -1,8 +1,3 @@
-"""F2: raise stubs are not accepted as fixes; sanctioned needs-human reply.
-
-Made-up acmekit / acmesdk fixtures only.
-"""
-
 from __future__ import annotations
 
 import json
@@ -208,6 +203,90 @@ def test_r2_module_level_raise_rejected(tmp_path: Path):
     assert result.status == SiteStatus.NEEDS_HUMAN
     assert (root / "mod.py").read_text(encoding="utf-8") == original
     assert "NotImplementedError" not in (root / "mod.py").read_text(encoding="utf-8")
+
+
+def test_r2_padded_raise_stub_with_assignment_rejected(tmp_path: Path):
+    root = _write_mod(
+        tmp_path,
+        """
+        import acmekit
+
+        def get_context(client):
+            invoice = acmekit.old_call(client)
+            items = invoice.get("lines") or []
+            total = sum(item.get("amount", 0) for item in items)
+            label = invoice.get("customer") or "unknown"
+            return {"total": total, "label": label, "count": len(items)}
+        """,
+    )
+    original = (root / "mod.py").read_text(encoding="utf-8")
+    stub = json.dumps(
+        {
+            "function_source": (
+                "def get_context(client):\n"
+                "    x = None\n"
+                '    raise NotImplementedError("Human intervention required: '
+                'no replacement for acmekit.old_call")\n'
+            ),
+            "new_imports": [],
+        }
+    )
+    client = FakeModelClient(responses=[stub, "would accept padded stub on base"])
+    report = apply_sites(
+        sites_from_payload(_impact(line=4)),
+        ApplyConfig(
+            root=root,
+            settings=_settings(max_attempts=1),
+            write=True,
+            client=client,
+            site_cleared=lambda *_a, **_k: True,
+        ),
+    )
+    result = report.results[0]
+    assert result.status == SiteStatus.NEEDS_HUMAN
+    assert "Human intervention" in (result.error or result.why)
+    assert (root / "mod.py").read_text(encoding="utf-8") == original
+
+
+def test_r2_padded_raise_stub_with_logging_rejected(tmp_path: Path):
+    root = _write_mod(
+        tmp_path,
+        """
+        import acmekit
+        import logging
+
+        def broken(client):
+            return acmekit.old_call(1)
+        """,
+    )
+    original = (root / "mod.py").read_text(encoding="utf-8")
+    stub = json.dumps(
+        {
+            "function_source": (
+                "def broken(client):\n"
+                '    logging.warning("cannot migrate acmekit.old_call")\n'
+                '    raise RuntimeError("Manual migration required: no replacement")\n'
+            ),
+            "new_imports": [],
+        }
+    )
+    client = FakeModelClient(responses=[stub, "would accept padded stub on base"])
+    report = apply_sites(
+        sites_from_payload(_impact(line=5)),
+        ApplyConfig(
+            root=root,
+            settings=_settings(max_attempts=1),
+            write=True,
+            client=client,
+            site_cleared=lambda *_a, **_k: True,
+        ),
+    )
+    result = report.results[0]
+    assert result.status == SiteStatus.NEEDS_HUMAN
+    assert "Manual migration" in (result.error or result.why) or "no replacement" in (
+        result.error or result.why
+    )
+    assert (root / "mod.py").read_text(encoding="utf-8") == original
 
 
 def test_r3_statement_shrink_rejected(tmp_path: Path):
