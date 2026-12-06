@@ -34,6 +34,7 @@ class Symbol:
     stub_hints: tuple[str, ...] = ()
     #: Text of the raise message, when this is a raise-only stub.
     stub_message: str = ""
+    args_text: str = ""
 
 
 def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
@@ -572,6 +573,7 @@ def _api_from_cache(payload: dict) -> dict[str, Symbol] | None:
             raise_only_stub=bool(raw.get("raise_only_stub")),
             stub_hints=tuple(raw.get("stub_hints") or ()),
             stub_message=str(raw.get("stub_message") or ""),
+            args_text=str(raw.get("args_text") or ""),
         )
     return found
 
@@ -610,6 +612,7 @@ def _clone(qual: str, sym: Symbol) -> Symbol:
         sym.raise_only_stub,
         sym.stub_hints,
         sym.stub_message,
+        sym.args_text,
     )
 
 
@@ -1025,6 +1028,7 @@ def _symbol(qualname: str, node: ast.AST) -> Symbol:
             required,
             _deprecated(node) or (init is not None and _deprecated(init)),
             "",
+            args_text=_args_text(init) if init is not None else "",
         )
     assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     params, kwonly, required = _params(node)
@@ -1042,6 +1046,7 @@ def _symbol(qualname: str, node: ast.AST) -> Symbol:
         stub,
         hints,
         message,
+        _args_text(node),
     )
 
 
@@ -1580,6 +1585,26 @@ def _params(node: ast.AST | None) -> tuple[tuple[str, ...], tuple[str, ...], tup
         if default is None:
             required.append(arg.arg)
     return tuple(names), tuple(kwonly), tuple(required)
+
+
+def _args_text(node: ast.AST | None) -> str:
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return ""
+    text = ast.unparse(node.args)
+    for name in ("self", "cls"):
+        if text == name:
+            return ""
+        prefix = name + ", "
+        if text.startswith(prefix):
+            text = text[len(prefix) :]
+            break
+    if text == "/":
+        return ""
+    if text.startswith("/, "):
+        text = text[3:]
+    elif text.startswith("/,"):
+        text = text[2:].lstrip()
+    return text
 
 
 def _deprecated(node: ast.AST) -> bool:
