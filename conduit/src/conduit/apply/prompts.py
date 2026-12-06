@@ -24,12 +24,19 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "constants for the target SDK; do not invent import paths or names.\n"
         "- Respond with a JSON object only:\n"
         '  {"function_source": "<full def ...>", "new_imports": ["import ...", ...]}\n'
-        "- If this site cannot be fixed from the given evidence (no usable replacement,\n"
-        "  required arguments whose values are unknown, or a change that needs judgment),\n"
-        "  respond with only:\n"
+        "- Make a best-effort rewrite from the evidence: rename parameters the release-diff\n"
+        "  names, choose the closest candidate method, and map argument values that fit the\n"
+        "  new types. Do not invent API names, import paths, or symbols absent from the\n"
+        "  evidence, candidates, or inventory.\n"
+        "- When a mapping is uncertain but a candidate can still express the call (for\n"
+        "  example a sensible value for a renamed or retyped argument), still rewrite and\n"
+        '  include "needs_review": "<one-sentence uncertainty>" so the site is marked\n'
+        "  fixed, needs review.\n"
+        "- Use needs_human only as a last resort when no candidate can express the call\n"
+        "  at all (no usable replacement symbol). Respond with only:\n"
         '  {"needs_human": "<one-sentence reason>"}\n'
         "- Do not replace the body with raise NotImplementedError or any other raise stub;\n"
-        "  use needs_human instead so the original code is left untouched.\n"
+        "  rewrite (with needs_review if uncertain), or needs_human only as a last resort.\n"
         "- function_source must be the complete function definition (def/async def),\n"
         "  not a unified diff and not the whole file.\n"
         "- If function_name is empty, the flagged line is a module-level statement:\n"
@@ -48,9 +55,9 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "- When a removed module-level function is replaced by a client class (candidates\n"
         "  like Class(...) / Class(...).method from a raise-stub hint), construct one\n"
         "  instance in the enclosing scope and reuse it for related calls in that scope.\n"
-        "- Keep the caller's argument values. Never add optional parameters with made-up\n"
-        "  defaults; only pass what the caller already passed (renaming kwargs when the\n"
-        "  release-diff says so).\n"
+        "- Keep the caller's argument values when they still fit. You may supply a\n"
+        "  reasonable value for a renamed or retyped argument when the evidence supports\n"
+        "  the mapping; mark that uncertainty with needs_review. Never invent API names.\n"
         "- Do not invent enum-style class attributes (Type.NAME / Type.name) on a type the\n"
         "  caller did not use. Prefer omitting a new optional parameter over guessing a\n"
         "  member that is not a public class attribute of the target SDK.\n"
@@ -149,8 +156,9 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
     if inventory_line:
         body += inventory_line + "\n\n"
     body += (
-        "Return JSON with function_source and new_imports that fixes the flagged call site, "
-        'or {"needs_human": "<reason>"} when a human must finish it.'
+        "Return JSON with function_source and new_imports that fixes the flagged call site "
+        '(add "needs_review" when the mapping is uncertain). '
+        'Use {"needs_human": "<reason>"} only as a last resort when no candidate can express the call.'
     )
     if feedback:
         body += f"\n\nPrevious attempt failed:\n{feedback}\nRetry with a corrected rewrite."
