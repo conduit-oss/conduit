@@ -194,12 +194,14 @@ def format_symbol_signature(sym: Symbol, *, display: str | None = None) -> str:
 def truncate_signature(signature: str, limit: int = MAX_SIGNATURE_CHARS) -> str:
     if len(signature) <= limit:
         return signature
-    open_paren = signature.rfind("(")
-    if open_paren < 0 or not signature.endswith(")"):
-        cut = max(0, limit - 3)
-        return signature[:cut] + "..."
+    span = _call_arg_span(signature)
+    if span is None:
+        return _ellipsis_cut(signature, limit)
+    open_paren, close_paren = span
     prefix = signature[: open_paren + 1]
-    inner = signature[open_paren + 1 : -1]
+    inner = signature[open_paren + 1 : close_paren]
+    if len(prefix) + 4 > limit:
+        return _ellipsis_cut(prefix, limit - 1) + ")"
     parts = _split_top_level(inner)
     kept: list[str] = []
     for part in parts:
@@ -210,6 +212,8 @@ def truncate_signature(signature: str, limit: int = MAX_SIGNATURE_CHARS) -> str:
         kept.append(part)
     if not kept:
         budget = max(0, limit - len(prefix) - 4)
+        if budget == 0:
+            return f"{prefix}...)"
         return f"{prefix}{inner[:budget]}...)"
     body = ", ".join(kept)
     with_ellipsis = f"{prefix}{body}, ...)"
@@ -226,13 +230,66 @@ def truncate_signature(signature: str, limit: int = MAX_SIGNATURE_CHARS) -> str:
     return f"{prefix}...)"
 
 
+def _ellipsis_cut(text: str, limit: int) -> str:
+    cut = max(0, limit - 3)
+    return text[:cut] + "..."
+
+
+def _call_arg_span(signature: str) -> tuple[int, int] | None:
+    opens: list[int] = []
+    last: tuple[int, int] | None = None
+    quote: str | None = None
+    escape = False
+    i = 0
+    n = len(signature)
+    while i < n:
+        ch = signature[i]
+        if quote is not None:
+            if escape:
+                escape = False
+            elif ch == "\\" and quote in "'\"":
+                escape = True
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in "'\"":
+            quote = ch
+            i += 1
+            continue
+        if ch == "(":
+            opens.append(i)
+        elif ch == ")":
+            if opens:
+                start = opens.pop()
+                if not opens:
+                    last = (start, i)
+        i += 1
+    return last
+
+
 def _split_top_level(inner: str) -> list[str]:
     if not inner.strip():
         return []
     parts: list[str] = []
     buf: list[str] = []
     depth = 0
+    quote: str | None = None
+    escape = False
     for char in inner:
+        if quote is not None:
+            buf.append(char)
+            if escape:
+                escape = False
+            elif char == "\\" and quote in "'\"":
+                escape = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in "'\"":
+            quote = char
+            buf.append(char)
+            continue
         if char in "([{":
             depth += 1
         elif char in ")]}":
@@ -469,10 +526,11 @@ def _params_from_signature(signature: str) -> set[str]:
     signature = signature.strip()
     if signature.startswith("async "):
         signature = signature[6:].lstrip()
-    open_paren = signature.rfind("(")
-    if open_paren < 0 or not signature.endswith(")"):
+    span = _call_arg_span(signature)
+    if span is None:
         return set()
-    inner = signature[open_paren + 1 : -1].strip()
+    open_paren, close_paren = span
+    inner = signature[open_paren + 1 : close_paren].strip()
     if not inner:
         return set()
     names: set[str] = set()
