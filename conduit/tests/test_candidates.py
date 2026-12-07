@@ -1495,3 +1495,16 @@ def test_acmekit_rename_without_same_owner_falls_back(tmp_path: Path):
     symbols = [row["symbol"] for row in cands]
     assert symbols[0].endswith("Factory.build"), symbols
     assert not any("Factory().build" in name for name in symbols), symbols
+
+
+def test_path_has_private_segment_single_implementation():
+    src = Path(__file__).resolve().parents[1] / "src" / "conduit"
+    for rel in ("impact/api.py", "apply/inventory.py"):
+        text = (src / rel).read_text(encoding="utf-8")
+        assert "def _path_has_private_segment" not in text, rel
+        assert "def path_has_private_segment" not in text, rel
+    from conduit.impact.candidates import path_has_private_segment
+
+    assert path_has_private_segment("pkg._internal.mod.fn")
+    assert not path_has_private_segment("pkg.mod.fn")
+    assert not path_has_private_segment("")
