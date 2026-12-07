@@ -24,6 +24,7 @@ from conduit.outside_in.specs import (
     service_for_module,
 )
 from conduit.outside_in.model import Chain, Entry, Hop, ServiceMap, UnresolvedCall
+from conduit.ast_names import is_record_class
 from conduit.prune.grep_imports import SKIP_DIRS
 
 _MAX_HOPS = 12
@@ -3039,25 +3040,7 @@ def _record_def_from_annotation(annotation: ast.AST, unit: ModUnit) -> Def | Non
 
 def _is_record_class(defn: Def) -> bool:
     node = defn.node
-    if not isinstance(node, ast.ClassDef):
-        return False
-    for base in node.bases:
-        if _simple_name(base) in {"NamedTuple", "TypedDict"}:
-            return True
-    for decorator in node.decorator_list:
-        if _simple_name(decorator) == "dataclass":
-            return True
-    return False
-
-
-def _simple_name(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    if isinstance(node, ast.Call):
-        return _simple_name(node.func)
-    return ""
+    return isinstance(node, ast.ClassDef) and is_record_class(node)
 
 
 def _class_record_fields(defn: Def) -> list[tuple[str, int, str]]:
