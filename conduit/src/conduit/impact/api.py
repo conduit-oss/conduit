@@ -34,6 +34,7 @@ class Symbol:
     stub_hints: tuple[str, ...] = ()
     #: Text of the raise message, when this is a raise-only stub.
     stub_message: str = ""
+    stub_text: str = ""
 
 
 def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
@@ -258,6 +259,7 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     # Hints must name a real replacement on the new surface, not the stub itself.
     hint_surface = new_public - stub_names
     stub_hints: dict[str, tuple[str, ...]] = {}
+    stub_text: dict[str, str] = {}
     for name, sym in after.items():
         if not sym.raise_only_stub:
             continue
@@ -267,6 +269,9 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
         grounded = _stub_hints_on_surface(sym.stub_hints, hint_surface)
         if grounded:
             stub_hints[name] = grounded
+        text = (sym.stub_text or "").strip()
+        if text:
+            stub_text[name] = text
     diff = _WheelDiff(changes)
     # Rewrite old return-class paths through relocation so receivers bound from
     # stub-replaced constructors attribute to the new class, not the deleted module.
@@ -277,6 +282,7 @@ def diff_wheels(old: Path, new: Path) -> list[ApiChange]:
     diff.added_params = added_params
     diff.before_params = before_params
     diff.stub_hints = stub_hints
+    diff.stub_text = stub_text
     # Return kinds / fields keyed by defining path and by published candidate display.
     candidate_return_kinds: dict[str, str] = dict(new_returns)
     candidate_return_attrs: dict[str, tuple[str, ...]] = {}
@@ -338,6 +344,7 @@ def _diff_to_cache(diff: _WheelDiff) -> dict:
         "added_params": {key: list(values) for key, values in diff.added_params.items()},
         "before_params": {key: list(values) for key, values in diff.before_params.items()},
         "stub_hints": {key: list(values) for key, values in diff.stub_hints.items()},
+        "stub_text": dict(diff.stub_text),
         "old_return_kinds": dict(diff.old_return_kinds),
         "new_return_kinds": dict(diff.new_return_kinds),
         "return_attrs": {key: list(values) for key, values in diff.return_attrs.items()},
@@ -400,6 +407,13 @@ def _diff_from_cache(payload: dict) -> _WheelDiff | None:
             str(key): tuple(values) if isinstance(values, list) else ()
             for key, values in stub_hints.items()
         }
+    stub_text = payload.get("stub_text") or {}
+    if isinstance(stub_text, dict):
+        diff.stub_text = {
+            str(key): str(value)
+            for key, value in stub_text.items()
+            if str(value or "").strip()
+        }
     old_kinds = payload.get("old_return_kinds") or {}
     if isinstance(old_kinds, dict):
         diff.old_return_kinds = {str(key): str(value) for key, value in old_kinds.items()}
@@ -447,6 +461,7 @@ class _WheelDiff(list):
     added_params: dict[str, tuple[str, ...]]
     before_params: dict[str, tuple[str, ...]]
     stub_hints: dict[str, tuple[str, ...]]
+    stub_text: dict[str, str]
     old_return_kinds: dict[str, str]
     new_return_kinds: dict[str, str]
     return_attrs: dict[str, tuple[str, ...]]
@@ -462,6 +477,7 @@ class _WheelDiff(list):
         self.added_params = {}
         self.before_params = {}
         self.stub_hints = {}
+        self.stub_text = {}
         self.old_return_kinds = {}
         self.new_return_kinds = {}
         self.return_attrs = {}
@@ -572,6 +588,7 @@ def _api_from_cache(payload: dict) -> dict[str, Symbol] | None:
             raise_only_stub=bool(raw.get("raise_only_stub")),
             stub_hints=tuple(raw.get("stub_hints") or ()),
             stub_message=str(raw.get("stub_message") or ""),
+            stub_text=str(raw.get("stub_text") or ""),
         )
     return found
 
@@ -610,6 +627,7 @@ def _clone(qual: str, sym: Symbol) -> Symbol:
         sym.raise_only_stub,
         sym.stub_hints,
         sym.stub_message,
+        sym.stub_text,
     )
 
 
@@ -1031,6 +1049,7 @@ def _symbol(qualname: str, node: ast.AST) -> Symbol:
     stub = is_raise_only_stub(node)
     hints = stub_message_hints(node) if stub else ()
     message = stub_raise_message(node) if stub else ""
+    text = stub_body_text(node) if stub else ""
     return Symbol(
         qualname,
         params,
@@ -1042,6 +1061,7 @@ def _symbol(qualname: str, node: ast.AST) -> Symbol:
         stub,
         hints,
         message,
+        text,
     )
 
 
@@ -1091,6 +1111,24 @@ def stub_raise_message(node: ast.AST) -> str:
             if texts:
                 return texts[0]
     return ""
+
+
+_MAX_STUB_TEXT = 1200
+
+
+def stub_body_text(node: ast.AST, *, max_chars: int = _MAX_STUB_TEXT) -> str:
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return ""
+    texts: list[str] = []
+    for child in node.body:
+        texts.extend(_string_texts(child))
+    parts = [part.strip() for part in texts if part and part.strip()]
+    if not parts:
+        return ""
+    text = "\n".join(parts).strip()
+    if max_chars > 0 and len(text) > max_chars:
+        text = text[: max_chars - 1].rstrip() + "…"
+    return text
 
 
 def _stub_hints_on_surface(hints: tuple[str, ...], new_public: set[str]) -> tuple[str, ...]:

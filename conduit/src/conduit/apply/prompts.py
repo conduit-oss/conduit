@@ -18,10 +18,13 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
         "Rules:\n"
         "- Rewrite ONLY the flagged function body (same function name).\n"
         "- You may list new import lines if required; do not edit other functions.\n"
-        "- Use only the release-diff evidence, new signature/docstring, and candidates "
-        "provided (candidates are newer-wheel public symbols that share name tokens).\n"
+        "- Use only the release-diff evidence, new signature/docstring, usage example, "
+        "and candidates provided (candidates are newer-wheel public symbols that share "
+        "name tokens).\n"
         "- When target_sdk_inventory is present, prefer those modules/classes/functions/"
         "constants for the target SDK; do not invent import paths or names.\n"
+        "- When target_sdk_usage_example is present, mirror that new-SDK call pattern "
+        "(argument names and shape); do not invent a different usage style.\n"
         "- Respond with a JSON object only:\n"
         '  {"function_source": "<full def ...>", "new_imports": ["import ...", ...]}\n'
         "- function_source must be the complete function definition (def/async def),\n"
@@ -131,6 +134,12 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
             "  installed target SDK. Prefer them for imports; invented names fail the\n"
             "  imports check.\n"
         )
+    usage_block = (pack.new_usage_example or "").strip()
+    if usage_block:
+        system += (
+            "- target_sdk_usage_example is a real Examples/Usage excerpt from the new\n"
+            "  SDK docstring for this symbol (or a candidate). Match its call shape.\n"
+        )
     helpers = same_file_helpers(pack)
     if helpers:
         # Read-only: shows how this function's inputs are shaped.
@@ -142,6 +151,8 @@ def propose_messages(pack: ContextPack, *, feedback: str = "") -> list[tuple[str
     # Compact one-liner outside the indented JSON so inventory does not balloon tokens.
     if inventory_line:
         body += inventory_line + "\n\n"
+    if usage_block:
+        body += usage_block + "\n\n"
     body += "Return JSON with function_source and new_imports that fixes the flagged call site."
     if feedback:
         body += f"\n\nPrevious attempt failed:\n{feedback}\nRetry with a corrected rewrite."

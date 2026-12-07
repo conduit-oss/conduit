@@ -265,6 +265,7 @@ def scan_impacts(
                 added_params=getattr(changes, "added_params", None) or {},
                 before_params=getattr(changes, "before_params", None) or {},
                 stub_hints=getattr(changes, "stub_hints", None) or {},
+                stub_text=getattr(changes, "stub_text", None) or {},
                 old_return_kinds=getattr(changes, "old_return_kinds", None) or {},
                 new_return_kinds=getattr(changes, "new_return_kinds", None) or {},
                 return_attrs=getattr(changes, "return_attrs", None) or {},
@@ -581,6 +582,7 @@ def _changes_for(
                 changes.added_params = getattr(wheel_diff, "added_params", {}) or {}
                 changes.before_params = getattr(wheel_diff, "before_params", {}) or {}
                 changes.stub_hints = getattr(wheel_diff, "stub_hints", {}) or {}
+                changes.stub_text = getattr(wheel_diff, "stub_text", {}) or {}
                 changes.old_return_kinds = getattr(wheel_diff, "old_return_kinds", {}) or {}
                 changes.new_return_kinds = getattr(wheel_diff, "new_return_kinds", {}) or {}
                 changes.return_attrs = getattr(wheel_diff, "return_attrs", {}) or {}
@@ -685,6 +687,7 @@ class _ChangeList(list):
     added_params: dict
     before_params: dict
     stub_hints: dict
+    stub_text: dict
     old_return_kinds: dict
     new_return_kinds: dict
     return_attrs: dict
@@ -699,6 +702,7 @@ class _ChangeList(list):
         self.added_params = {}
         self.before_params = {}
         self.stub_hints = {}
+        self.stub_text = {}
         self.old_return_kinds = {}
         self.new_return_kinds = {}
         self.return_attrs = {}
@@ -712,6 +716,7 @@ def _with_candidates(
     added_params: dict[str, tuple[str, ...]] | None = None,
     before_params: dict[str, tuple[str, ...]] | None = None,
     stub_hints: dict[str, tuple[str, ...]] | None = None,
+    stub_text: dict[str, str] | None = None,
     old_return_kinds: dict[str, str] | None = None,
     new_return_kinds: dict[str, str] | None = None,
     return_attrs: dict[str, tuple[str, ...]] | None = None,
@@ -730,14 +735,21 @@ def _with_candidates(
 
     before = before_params or {}
     hints = stub_hints or {}
+    texts = stub_text or {}
     old_kinds = old_return_kinds or {}
     new_kinds = new_return_kinds or {}
     attrs_map = return_attrs or {}
     gone = gone_modules or set()
     out: list[Impact] = []
     for item in impacts:
+        stub = (
+            texts.get(item.symbol)
+            or texts.get(item.old)
+            or texts.get(item.symbol or item.old or item.change)
+            or ""
+        )
         if not needs_replacement_candidates(kind=item.kind, new=item.new):
-            out.append(item)
+            out.append(replace(item, stub_text=stub) if stub else item)
             continue
         removed = item.symbol or item.old or item.change
         # Names under a wholly removed submodule: leaf equals only (or empty).
@@ -747,10 +759,10 @@ def _with_candidates(
                 added_signatures or {},
                 surface=surviving,
             )
-            out.append(replace(item, candidates=tuple(cands)))
+            out.append(replace(item, candidates=tuple(cands), stub_text=stub))
             continue
         if not added_signatures:
-            out.append(item)
+            out.append(replace(item, stub_text=stub) if stub else item)
             continue
         old_params = before.get(item.symbol) or before.get(item.old) or ()
         cands = pick_candidates(
@@ -771,7 +783,14 @@ def _with_candidates(
             top = dict(cands[0])
             top["return_shape"] = dict(note)
             cands = [top, *cands[1:]]
-        out.append(replace(item, candidates=tuple(cands), return_shape=dict(note or {})))
+        out.append(
+            replace(
+                item,
+                candidates=tuple(cands),
+                return_shape=dict(note or {}),
+                stub_text=stub,
+            )
+        )
     return out
 
 
