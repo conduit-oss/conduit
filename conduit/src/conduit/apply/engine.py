@@ -35,6 +35,7 @@ from conduit.apply.context import (
     span_consumes_call_result,
 )
 from conduit.apply.feedback import trim_test_feedback
+from conduit.apply.io import read_source
 from conduit.apply.inventory import (
     build_allowlist,
     build_inventory,
@@ -353,7 +354,7 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
             if site.via_wrapper:
                 report.results.append(_apply_one(site, work, client, report))
                 continue
-            originals.setdefault(site.path, _read(config.root / site.path))
+            originals.setdefault(site.path, read_source(config.root / site.path))
             if site.path not in lines.paths:
                 lines.paths.append(site.path)
             texts_of[id(site)] = texts.get(id(site), "")
@@ -526,7 +527,7 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 )
                 continue
             note = lines.gaps.get(site.path, "")
-            review = _review_drops(originals.get(site.path, ""), _read(scratch / site.path), site.line)
+            review = _review_drops(originals.get(site.path, ""), read_source(scratch / site.path), site.line)
             kw = [name for name in (done.dropped or []) if repr(name) not in (review or "")]
             if kw:
                 shown = ", ".join(repr(name) for name in kw)
@@ -551,7 +552,7 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 why = f"{why} {note}".strip()
             report.results[slots[key]] = replace(done, status=SiteStatus.FIXED_VERIFIED, why=why)
         for path, before in originals.items():
-            after = _read(scratch / path)
+            after = read_source(scratch / path)
             for key in accepted:
                 if report.results[slots[key]].site.path == path:
                     report.results[slots[key]].diff = unified_diff_for(path, before, after)
@@ -559,13 +560,6 @@ def _apply_batch(selected: list[ImpactSite], config: ApplyConfig, client: ModelC
                 _write_file(config.root, path, after)
         if len(ranks) == len(report.results):
             report.results[:] = [item for _rank, item in sorted(zip(ranks, report.results), key=lambda pair: pair[0])]
-
-
-def _read(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
 
 
 def _run_cmd(command: str, cwd: Path, env: dict[str, str] | None = None) -> tuple[bool, str, int]:
@@ -639,7 +633,7 @@ def _targeted_command(
     for sink in accepted.values():
         site = sink["site"]
         before = originals.get(site.path, "")
-        after = _read(scratch / site.path)
+        after = read_source(scratch / site.path)
         linenos = changed_line_numbers(before, after)
         if linenos:
             changes.setdefault(site.path.replace("\\", "/"), set()).update(linenos)
@@ -1062,7 +1056,7 @@ def _blame(output: str, scratch: Path, accepted: dict[int, dict[str, Any]]) -> l
     for key, sink in accepted.items():
         path = sink["site"].path
         block = sink.get("block", "")
-        text = _read(scratch / path)
+        text = read_source(scratch / path)
         at = text.find(block) if block else -1
         first = text.count("\n", 0, at) + 1 if at >= 0 else 0
         last = first + block.count("\n")
@@ -1110,7 +1104,7 @@ def _held_back_imports(
         if result.status != SiteStatus.NEEDS_HUMAN:
             continue
         site = result.site
-        source = _read(scratch / site.path) or originals.get(site.path, "")
+        source = read_source(scratch / site.path) or originals.get(site.path, "")
         for name in sorted(removed_names(source, site)):
             if re.search(rf"cannot import name ['\"]{re.escape(name)}['\"]", output) or (
                 f"'{name}'" in output and "ImportError" in output
@@ -1204,7 +1198,7 @@ def _park_unloaded(
             continue
         line, symbol = hit
         why = f"tests could not load: {site.path}:{line} still imports {symbol}"
-        text = stashed.setdefault(site.path, _read(scratch / site.path))
+        text = stashed.setdefault(site.path, read_source(scratch / site.path))
         done = report.results[slots[key]]
         report.results[slots[key]] = replace(
             done,
@@ -2007,7 +2001,7 @@ def _finding_owner(
         # Inside a shared span: only hand off findings about the other symbol.
         if inside and not _finding_matches_site(other, text, symbol):
             continue
-        body = patched if _path_match(path, site.path) else _read(root / other.path)
+        body = patched if _path_match(path, site.path) else read_source(root / other.path)
         bounds = _span_in(body, sink.get("block") or "")
         if bounds is not None and bounds[0] <= line <= bounds[1]:
             return key
@@ -2276,7 +2270,7 @@ def _final_recheck(
                 _rebuild(scratch, originals, accepted, texts, site.path)
                 dropped = changed = True
                 continue
-            body = _read(scratch / site.path)
+            body = read_source(scratch / site.path)
             span = _span_in(body, sink.get("block") or "")
             breaks: list[tuple[str, str]] = []
             if span is None and not handed.get(key):
@@ -2352,7 +2346,7 @@ def _undefined_names(
         if not sink.get("hold"):
             by_path.setdefault(sink["site"].path, []).append(key)
     for path, keys in by_path.items():
-        before, after = originals.get(path, ""), _read(scratch / path)
+        before, after = originals.get(path, ""), read_source(scratch / path)
         if before == after:
             continue
         try:
@@ -2566,7 +2560,7 @@ def _accepted_owner(
         other_site = sink["site"]
         if inside and not _finding_matches_site(other_site, text, symbol):
             continue
-        bounds = _span_in(_read(scratch / other_site.path), sink.get("block") or "")
+        bounds = _span_in(read_source(scratch / other_site.path), sink.get("block") or "")
         if bounds is not None and bounds[0] <= located[1] <= bounds[1]:
             return other
         if (
@@ -2639,7 +2633,7 @@ def _dependency_order(
     for site in sites:
         if id(site) in covered or site.via_wrapper:
             continue
-        source = _read(root / site.path)
+        source = read_source(root / site.path)
         try:
             tree = ast.parse(source)
             found = enclosing_function(source, site.line)
@@ -2874,7 +2868,7 @@ def _upcoming_owner(
             continue
         moved = _relocate(root, other, line_text) or other
         try:
-            found = enclosing_function(_read(root / moved.path), moved.line)
+            found = enclosing_function(read_source(root / moved.path), moved.line)
         except ContextError:
             found = None
         first, last = (found[2], found[3]) if found else (moved.line, moved.line)
@@ -2924,7 +2918,7 @@ def _unresolved_dependencies(
         if key in accepted or result.status != SiteStatus.NEEDS_HUMAN:
             continue
         moved = _relocate(scratch, result.site, texts.get(key, "")) or result.site
-        body = _read(scratch / moved.path)
+        body = read_source(scratch / moved.path)
         try:
             span = enclosing_function(body, moved.line)
         except ContextError:
