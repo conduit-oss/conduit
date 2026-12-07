@@ -63,6 +63,7 @@ class Impact:
     #: When a removed callable's top candidate returns a different shape
     #: (container → object/model): ``old_kind``, ``new_kind``, ``attributes``.
     return_shape: dict[str, Any] = field(default_factory=dict)
+    stub_text: str = ""
 
     def to_dict(self) -> dict:
         payload = {
@@ -81,4 +82,6 @@ class Impact:
         }
         if self.return_shape:
             payload["return_shape"] = dict(self.return_shape)
+        if self.stub_text:
+            payload["stub_text"] = self.stub_text
         return payload
