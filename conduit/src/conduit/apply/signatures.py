@@ -7,6 +7,7 @@ annotations as source text, plus TypedDict parameter types it names.
 from __future__ import annotations
 
 import ast
+import re
 import zipfile
 from functools import lru_cache
 from pathlib import Path
@@ -15,6 +16,10 @@ _MAX_SIGNATURE = 2500
 _MAX_TYPES = 4
 _MAX_TYPE = 500
 _MAX_FIELD = 100
+_MAX_USAGE_EXAMPLE = 800
+_MAX_USAGE_SYMBOLS = 2
+_EXAMPLE_HEADER = re.compile(r"^(Examples?|Usage)\s*:\s*$", re.IGNORECASE)
+_SECTION_HEADER = re.compile(r"^[A-Za-z][A-Za-z0-9 _-]*:\s*$")
 
 
 def new_release_wheel(
@@ -45,6 +50,112 @@ def signatures_for(wheel: Path | None, symbols: list[str]) -> dict[str, str]:
             if text:
                 out[symbol] = text
     return out
+
+
+def usage_examples_for(wheel: Path | None, symbols: list[str]) -> dict[str, str]:
+    if wheel is None:
+        return {}
+    modules = _modules(str(wheel))
+    out: dict[str, str] = {}
+    for symbol in symbols:
+        if not symbol or symbol in out:
+            continue
+        text = _usage_example_text(modules, symbol)
+        if text:
+            out[symbol] = text
+        if len(out) >= _MAX_USAGE_SYMBOLS:
+            break
+    return out
+
+
+def format_usage_example_block(examples: dict[str, str]) -> str:
+    parts = [f"{symbol}:\n{text}" for symbol, text in examples.items() if text]
+    if not parts:
+        return ""
+    return "target_sdk_usage_example:\n" + "\n\n".join(parts)
+
+
+def usage_example_token_estimate(examples: dict[str, str] | str) -> int:
+    if isinstance(examples, str):
+        block = examples
+    else:
+        block = format_usage_example_block(examples)
+    if not block:
+        return 0
+    return max(1, (len(block) + 3) // 4)
+
+
+def _usage_example_text(modules: dict[str, ast.Module], symbol: str) -> str:
+    node = _callable_node(modules, symbol)
+    if node is None:
+        return ""
+    doc = ast.get_docstring(node) or ""
+    return _example_from_docstring(doc, max_chars=_MAX_USAGE_EXAMPLE)
+
+
+def _callable_node(modules: dict[str, ast.Module], symbol: str) -> ast.AST | None:
+    parts = symbol.split(".")
+    resolved = _resolve_callable(modules, symbol)
+    if resolved is not None:
+        return resolved
+    if parts and parts[-1][:1].isupper():
+        klass = _find_class(modules, parts[-1], ".".join(parts[:-1]) if len(parts) > 1 else "")
+        if klass is not None:
+            _module, node = klass
+            init = _member(modules, _module, node, "__init__")
+            if isinstance(init, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if ast.get_docstring(init):
+                    return init
+            return node
+    found: list[tuple[int, str, ast.AST]] = []
+    lengths = (2,) if len(parts) >= 2 and parts[-2][:1].isupper() else (1,)
+    for owner_len in lengths:
+        if len(parts) <= owner_len:
+            continue
+        tail = parts[-owner_len:]
+        for module_name, tree in modules.items():
+            node = _lookup(tree, tail)
+            if node is None:
+                continue
+            shared = _shared_prefix(module_name.split("."), parts)
+            found.append((shared, module_name, node))
+        if found:
+            break
+    if not found:
+        return None
+    found.sort(key=lambda item: (-item[0], item[1]))
+    return found[0][2]
+
+
+def _example_from_docstring(doc: str, *, max_chars: int) -> str:
+    if not doc or not doc.strip():
+        return ""
+    lines = doc.expandtabs().splitlines()
+    start: int | None = None
+    for index, line in enumerate(lines):
+        if _EXAMPLE_HEADER.match(line.strip()):
+            start = index + 1
+            break
+    if start is None:
+        return ""
+    body: list[str] = []
+    for line in lines[start:]:
+        stripped = line.strip()
+        if stripped and _SECTION_HEADER.match(stripped) and not _EXAMPLE_HEADER.match(stripped):
+            break
+        body.append(line)
+    while body and not body[0].strip():
+        body.pop(0)
+    while body and not body[-1].strip():
+        body.pop()
+    if not body:
+        return ""
+    indents = [len(line) - len(line.lstrip(" ")) for line in body if line.strip()]
+    pad = min(indents) if indents else 0
+    text = "\n".join(line[pad:] if len(line) >= pad else line for line in body).strip()
+    if len(text) > max_chars:
+        text = text[: max_chars - 1].rstrip() + "…"
+    return text
 
 
 @lru_cache(maxsize=8)

@@ -53,6 +53,7 @@ def sites_from_payload(raw: Any) -> list[ImpactSite]:
             top_note = candidates[0].get("return_shape")
             if isinstance(top_note, dict):
                 return_shape = dict(top_note)
+        stub_text = str(item.get("stub_text") or "").strip()
         for site in item.get("sites") or []:
             if not isinstance(site, dict):
                 continue
@@ -79,6 +80,7 @@ def sites_from_payload(raw: Any) -> list[ImpactSite]:
                     evidence=dict(evidence),
                     candidates=candidates,
                     return_shape=dict(return_shape),
+                    stub_text=stub_text,
                     via_wrapper=bool(site.get("via_wrapper")),
                 )
             )
