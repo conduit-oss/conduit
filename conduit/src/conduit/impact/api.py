@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from conduit.analysis_cache import file_sha256, read_json, write_json
+from conduit.impact.candidates import path_has_private_segment
 from conduit.impact.model import ApiChange
 
 _SKIP_DIRS = {"tests", "test", "testing", "__pycache__"}
@@ -1311,35 +1312,27 @@ def _binding_kind(node: ast.AST) -> str:
     return ""
 
 
-def _path_has_private_segment(name: str) -> bool:
-    for part in name.split("."):
-        base = part.split("(", 1)[0]
-        if base.startswith("_") and not (base.startswith("__") and base.endswith("__")):
-            return True
-    return False
-
-
 def _public_alias_name(qual: str, aliases: dict[str, tuple[str, ...]] | None) -> str:
     """Prefer a public re-export (``pkg.Client``) over ``pkg._client.Client``."""
     if not aliases:
         return qual
     names = list(aliases.get(qual, ()))
-    public = [name for name in names if not _path_has_private_segment(name)]
+    public = [name for name in names if not path_has_private_segment(name)]
     pool = public or names
     if not pool:
         return qual
     pool.sort(key=lambda name: (name.count("."), len(name), name))
     best = pool[0]
-    if _path_has_private_segment(qual) and not _path_has_private_segment(best):
+    if path_has_private_segment(qual) and not path_has_private_segment(best):
         return best
-    if not _path_has_private_segment(qual):
+    if not path_has_private_segment(qual):
         return qual
     return best
 
 
 def _prefer_public_display(display: str, aliases: dict[str, tuple[str, ...]] | None) -> str:
     """Rewrite ``pkg._mod.Name`` / ctor roots to a public alias when one exists."""
-    if not aliases or not _path_has_private_segment(display):
+    if not aliases or not path_has_private_segment(display):
         return display
     if "()" in display:
         root, _, rest = display.partition("()")

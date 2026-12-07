@@ -23,7 +23,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from conduit.apply.io import read_source
-from conduit.impact.candidates import symbol_tokens
+from conduit.impact.candidates import path_has_private_segment, symbol_tokens
 
 #: Hard cap for names shown in the propose prompt.
 MAX_INVENTORY = 30
@@ -187,7 +187,7 @@ def import_feedback(
         # Private submodule import when the same leaf is a public re-export.
         if (
             public
-            and _path_has_private_segment(name)
+            and path_has_private_segment(name or "")
             and (public in pool_set or public in allow_set)
         ):
             lines.append(f"- {name} (use {public})")
@@ -216,14 +216,6 @@ def import_feedback(
         f"({IMPORTS_STAGE} stage)."
     )
     return "\n".join(lines)
-
-
-def _path_has_private_segment(name: str) -> bool:
-    for part in (name or "").split("."):
-        base = part.split("(", 1)[0]
-        if base.startswith("_") and not (base.startswith("__") and base.endswith("__")):
-            return True
-    return False
 
 
 def is_imports_failure(text: str) -> bool:
